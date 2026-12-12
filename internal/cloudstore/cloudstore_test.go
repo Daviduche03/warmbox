@@ -51,7 +51,7 @@ func TestManifestRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	m, err := s.BuildManifest(ctx, f, size, chunk)
+	m, err := s.BuildManifest(ctx, f, size, chunk, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +203,7 @@ func TestApplyManifestSkipsIdentical(t *testing.T) {
 	if _, err := f.WriteAt(bytes.Repeat([]byte{9}, chunk), 2*chunk); err != nil {
 		t.Fatal(err)
 	}
-	m, err := s.BuildManifest(ctx, f, size, chunk)
+	m, err := s.BuildManifest(ctx, f, size, chunk, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +260,7 @@ func TestApplyManifestHealsCorruption(t *testing.T) {
 	if _, err := f.WriteAt(want, 0); err != nil {
 		t.Fatal(err)
 	}
-	m, err := s.BuildManifest(ctx, f, size, chunk)
+	m, err := s.BuildManifest(ctx, f, size, chunk, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,5 +361,178 @@ func TestLocalChunksReadThrough(t *testing.T) {
 	}
 	if _, err := os.Stat(cache); !os.IsNotExist(err) {
 		t.Fatal("read-through created a cache copy")
+	}
+}
+
+// The local read-through path must verify against the hash exactly like the
+// remote path: corrupt bytes under a hash name are rejected, never served
+// (ApplyManifest no longer re-hashes on top of GetChunk).
+func TestLocalChunksRejectCorrupt(t *testing.T) {
+	ctx := context.Background()
+	s, root := testStore(t)
+	localChunks := filepath.Join(root, "remote", "chunks")
+	s.SetLocalChunksDir(localChunks)
+
+	data := bytes.Repeat([]byte{0xCD}, 32)
+	h, err := s.PutChunk(ctx, data)
+	if err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localChunks, h), []byte("corrupt local bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetChunk(ctx, h, ""); err == nil {
+		t.Fatal("expected an error for hash-mismatched local bytes")
+	}
+}
+
+// A chunk unchanged since the previous manifest is not re-uploaded: deleting
+// its remote object after the first build proves the second build skipped
+// Exists+Put for it (it still references the hash), while a changed chunk is
+// uploaded again.
+func TestBuildManifestPrevSkipsUnchanged(t *testing.T) {
+	ctx := context.Background()
+	s, root := testStore(t)
+
+	img := filepath.Join(root, "disk.img")
+	f, err := os.OpenFile(img, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	const size = 4 << 20
+	const chunk = 1 << 20
+	if err := f.Truncate(size); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(bytes.Repeat([]byte{7}, chunk), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(bytes.Repeat([]byte{9}, chunk), 2*chunk); err != nil {
+		t.Fatal(err)
+	}
+	prev, err := s.BuildManifest(ctx, f, size, chunk, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unchangedHash := prev.Chunks["0"]
+	changedIdx := "2"
+
+	// Simulate the chunk vanishing remotely: a correct prev-shortcut build
+	// never notices (it does not stat or re-put it), a naive one re-uploads.
+	if err := s.DeleteChunk(ctx, unchangedHash); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(bytes.Repeat([]byte{0x3}, chunk), 2*chunk); err != nil {
+		t.Fatal(err)
+	}
+	m, err := s.BuildManifest(ctx, f, size, chunk, prev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Chunks["0"] != unchangedHash {
+		t.Fatalf("unchanged chunk hash = %v, want %s", m.Chunks["0"], unchangedHash)
+	}
+	if s.Exists(ctx, s.chunkPath(unchangedHash)) {
+		t.Fatal("unchanged chunk was re-uploaded despite matching prev")
+	}
+	if m.Chunks[changedIdx] == prev.Chunks[changedIdx] {
+		t.Fatal("changed chunk kept its old hash")
+	}
+	if !s.Exists(ctx, s.chunkPath(m.Chunks[changedIdx])) {
+		t.Fatal("changed chunk was not uploaded")
+	}
+	// A prev with a different geometry must be ignored, not trusted.
+	if _, err := f.WriteAt(bytes.Repeat([]byte{8}, chunk), 0); err != nil {
+		t.Fatal(err)
+	}
+	wrongGeom := &Manifest{ChunkSize: chunk * 2, Size: size, Chunks: map[string]string{"0": Hash(bytes.Repeat([]byte{8}, chunk))}}
+	m2, err := s.BuildManifest(ctx, f, size, chunk, wrongGeom)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.Exists(ctx, s.chunkPath(m2.Chunks["0"])) {
+		t.Fatal("chunk under wrong-geometry prev was not uploaded")
+	}
+}
+
+// An all-zero image on a local-chunk store uploads nothing and its chunks
+// dir may not even exist yet; the once-per-commit dir sync must not fail it.
+func TestBuildManifestZeroImageLocalChunks(t *testing.T) {
+	ctx := context.Background()
+	s, root := testStore(t)
+	s.SetLocalChunksDir(filepath.Join(root, "remote", "never-created"))
+
+	img := filepath.Join(root, "disk.img")
+	f, err := os.OpenFile(img, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := f.Truncate(2 << 20); err != nil {
+		t.Fatal(err)
+	}
+	m, err := s.BuildManifest(ctx, f, 2<<20, 1<<20, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Chunks) != 0 {
+		t.Fatalf("zero image produced chunks: %v", keys(m))
+	}
+}
+
+// Chunk indices must be dispatched in ascending order, not map order.
+func TestSortedChunkIndices(t *testing.T) {
+	m := &Manifest{Chunks: map[string]string{
+		"200": "a", "3": "b", "0": "c", "17": "d", "notanumber": "e", "9": "f",
+	}}
+	got := sortedChunkIndices(m)
+	want := []int{0, 3, 9, 17, 200}
+	if len(got) != len(want) {
+		t.Fatalf("sortedChunkIndices = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("sortedChunkIndices = %v, want %v", got, want)
+		}
+	}
+}
+
+// PutJSON round-trips and leaves no temp file behind after publishing.
+func TestPutJSONAtomicPublish(t *testing.T) {
+	ctx := context.Background()
+	s, root := testStore(t)
+
+	want := &Manifest{ChunkSize: 16, Size: 64, Chunks: map[string]string{"0": "abc"}}
+	if err := s.PutJSON(ctx, "volumes/v1/manifest.json", want); err != nil {
+		t.Fatalf("putjson: %v", err)
+	}
+	var got Manifest
+	if err := s.GetJSON(ctx, "volumes/v1/manifest.json", &got); err != nil {
+		t.Fatalf("getjson: %v", err)
+	}
+	if got.ChunkSize != 16 || got.Size != 64 || got.Chunks["0"] != "abc" {
+		t.Fatalf("round-trip mismatch: %+v", got)
+	}
+	var strays []string
+	err := filepath.Walk(filepath.Join(root, "remote"), func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info != nil && !info.IsDir() && len(info.Name()) > 5 && info.Name()[len(info.Name())-5:] == ".tmp" {
+			strays = append(strays, p)
+		}
+		for i := 0; i+5 <= len(info.Name()); i++ {
+			if info.Name()[i:i+5] == ".tmp-" {
+				strays = append(strays, p)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(strays) != 0 {
+		t.Fatalf("temp files left behind: %v", strays)
 	}
 }

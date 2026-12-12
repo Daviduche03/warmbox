@@ -22,6 +22,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	rfs "github.com/rclone/rclone/fs"
@@ -60,7 +62,25 @@ type Store struct {
 	// maxCacheBytes bounds cacheDir for real remotes (LRU by mtime).
 	// <= 0 means DefaultMaxCacheBytes.
 	maxCacheBytes int64
+
+	// pruneMu serializes cache scans; lastPrune (unixnano) throttles the
+	// automatic scans triggered from GetChunk/ApplyManifest to at most one
+	// per pruneInterval, instead of a full O(cache) stat walk per chunk
+	// fetch (O(N^2) over an apply). Explicit PruneCache calls bypass it.
+	pruneMu   sync.Mutex
+	lastPrune atomic.Int64
+
+	// tmpSeq makes PutJSON temp names unique across concurrent publishes.
+	tmpSeq atomic.Uint64
 }
+
+// pruneInterval is the minimum wall-clock gap between automatic cache prunes.
+const pruneInterval = 10 * time.Second
+
+// chunkWorkers bounds parallel chunk fetch/upload work in BuildManifest and
+// ApplyManifest. Two workers overlap one chunk's I/O with the next chunk's
+// hash/read while keeping memory bounded (2 buffers + 2 fetched chunks).
+const chunkWorkers = 2
 
 // New builds a Store. chunkSize <= 0 uses DefaultChunkSize.
 func New(f rfs.Fs, chunkRoot string, chunkSize int64) *Store {
@@ -165,13 +185,41 @@ func (s *Store) GetJSON(ctx context.Context, remote string, v any) error {
 	return json.NewDecoder(rc).Decode(v)
 }
 
-// PutJSON writes a JSON document.
+// PutJSON writes a JSON document, publishing it atomically where the
+// backend supports a server-side move: the bytes land under a unique temp
+// name in the same directory first, then are moved onto the final name, so a
+// crash mid-publish can only ever leave the old document or the new one —
+// never a torn one. Backends without a move feature fall back to a direct
+// write (the pre-existing behaviour, no worse).
 func (s *Store) PutJSON(ctx context.Context, remote string, v any) error {
-	data, err := json.MarshalIndent(v, "", "  ")
+	data, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	return s.PutBytes(ctx, remote, data)
+	return s.putBytesAtomic(ctx, remote, data)
+}
+
+func (s *Store) putBytesAtomic(ctx context.Context, remote string, data []byte) error {
+	tmp := remote + ".tmp-" + strconv.FormatInt(time.Now().UnixNano(), 10) +
+		"-" + strconv.FormatUint(s.tmpSeq.Add(1), 10)
+	if err := s.PutBytes(ctx, tmp, data); err != nil {
+		_ = s.Delete(ctx, tmp)
+		return err
+	}
+	if s.fs != nil {
+		if feat := s.fs.Features(); feat != nil && feat.Move != nil {
+			mv := feat.Move
+			if src, err := s.fs.NewObject(ctx, tmp); err == nil {
+				if _, err := mv(ctx, src, remote); err == nil {
+					return nil
+				}
+			}
+		}
+	}
+	// No (working) server-side move: publish directly, then drop the temp.
+	err := s.PutBytes(ctx, remote, data)
+	_ = s.Delete(ctx, tmp)
+	return err
 }
 
 // PutBytes writes raw bytes to a remote path.
@@ -212,13 +260,18 @@ func (s *Store) chunkPath(hash string) string { return s.chunkRoot + "/" + hash 
 // identical chunk already exists it is a no-op (dedup).
 func (s *Store) PutChunk(ctx context.Context, data []byte) (string, error) {
 	h := Hash(data)
-	if s.Exists(ctx, s.chunkPath(h)) {
-		return h, nil
-	}
-	if err := s.PutBytes(ctx, s.chunkPath(h), data); err != nil {
+	if err := s.putChunkByHash(ctx, h, data); err != nil {
 		return "", err
 	}
 	return h, nil
+}
+
+// putChunkByHash is PutChunk for a caller that already hashed data.
+func (s *Store) putChunkByHash(ctx context.Context, h string, data []byte) error {
+	if s.Exists(ctx, s.chunkPath(h)) {
+		return nil
+	}
+	return s.PutBytes(ctx, s.chunkPath(h), data)
 }
 
 // GetChunk returns a chunk by content hash, using cacheDir as a local cache.
@@ -231,11 +284,18 @@ func (s *Store) PutChunk(ctx context.Context, data []byte) (string, error) {
 // When the remote is a local dir (see SetLocalChunksDir) the bytes are read
 // straight through to it and cacheDir is untouched: copying them would store
 // every byte twice on one disk for no benefit.
+//
+// Every path verifies the fetched bytes against hash exactly once before
+// returning them — local read-through included — so callers must not (and
+// need not) re-hash. A mismatch is always an error, never served data.
 func (s *Store) GetChunk(ctx context.Context, hash, cacheDir string) ([]byte, error) {
 	if s.localChunks != "" {
 		b, err := os.ReadFile(filepath.Join(s.localChunks, hash))
 		if err != nil {
 			return nil, err
+		}
+		if Hash(b) != hash {
+			return nil, fmt.Errorf("chunk %s: local bytes do not match their hash", hash)
 		}
 		return b, nil
 	}
@@ -258,7 +318,7 @@ func (s *Store) GetChunk(ctx context.Context, hash, cacheDir string) ([]byte, er
 	if cacheDir != "" {
 		_ = os.MkdirAll(cacheDir, 0o755)
 		_ = writeFileAtomic(filepath.Join(cacheDir, hash), b, 0o644)
-		_, _ = s.pruneCache(cacheDir)
+		s.maybePruneCache(cacheDir)
 	}
 	return b, nil
 }
@@ -303,11 +363,29 @@ func (s *Store) PruneCache(cacheDir string, maxBytes int64) (int64, error) {
 	return s.pruneCacheTo(cacheDir, maxBytes)
 }
 
-func (s *Store) pruneCache(cacheDir string) (int64, error) {
-	return s.pruneCacheTo(cacheDir, 0)
+// maybePruneCache runs the automatic cache prune at most once per
+// pruneInterval across all callers (GetChunk fetches, ApplyManifest): the
+// scan stats every cache entry, so doing it per chunk made an N-chunk apply
+// O(N^2) in directory stats. The first caller to claim the interval slot
+// does the scan; everyone else returns immediately.
+func (s *Store) maybePruneCache(cacheDir string) {
+	if cacheDir == "" || s.localChunks != "" {
+		return
+	}
+	now := time.Now()
+	last := s.lastPrune.Load()
+	if last != 0 && now.Sub(time.Unix(0, last)) < pruneInterval {
+		return
+	}
+	if !s.lastPrune.CompareAndSwap(last, now.UnixNano()) {
+		return // another goroutine claimed this interval
+	}
+	_, _ = s.pruneCacheTo(cacheDir, 0)
 }
 
 func (s *Store) pruneCacheTo(cacheDir string, maxBytes int64) (int64, error) {
+	s.pruneMu.Lock()
+	defer s.pruneMu.Unlock()
 	max := maxBytes
 	if max <= 0 {
 		max = s.maxCacheBytes
@@ -379,7 +457,24 @@ func Hash(data []byte) string {
 // BuildManifest reads the allocated bytes of a local image and uploads them as
 // content-addressed chunks, skipping holes and all-zero chunks. On filesystems
 // that report holes this reads only the used space, not the whole disk.
-func (s *Store) BuildManifest(ctx context.Context, img *os.File, size, chunkSize int64) (*Manifest, error) {
+//
+// prev, when non-nil and built with the same chunk size, is the previously
+// published manifest for this image: a chunk whose freshly computed hash
+// equals prev's hash at the same index is provably unchanged and already
+// stored (it was uploaded before prev was published), so its Exists check
+// and re-upload are skipped entirely. The bytes are still read and hashed —
+// that is what proves them unchanged. nil prev (first commit) uploads with
+// the usual Exists dedup.
+//
+// Chunks are processed by at most chunkWorkers goroutines, each with its own
+// buffer, dispatched in ascending index order. The manifest is only returned
+// once every upload has completed (the publish barrier lives in the caller,
+// which writes the manifest after this returns); if any upload fails the
+// error is returned and no manifest is built at all. On a local-chunk-dir
+// store the chunks directory gets one batched sync before returning, so a
+// manifest published right after this cannot reference chunk files whose
+// directory entries have not reached disk.
+func (s *Store) BuildManifest(ctx context.Context, img *os.File, size, chunkSize int64, prev *Manifest) (*Manifest, error) {
 	if chunkSize <= 0 {
 		chunkSize = s.chunkSize
 	}
@@ -389,30 +484,108 @@ func (s *Store) BuildManifest(ctx context.Context, img *os.File, size, chunkSize
 		return nil, err
 	}
 	n := int((size + chunkSize - 1) / chunkSize)
-	buf := make([]byte, chunkSize)
+	jobs := make([]int, 0, n)
 	for idx := 0; idx < n; idx++ {
 		if alloc != nil && !alloc[idx] {
 			continue
 		}
-		off := int64(idx) * chunkSize
-		ln := chunkSize
-		if rem := size - off; rem < ln {
-			ln = rem
+		jobs = append(jobs, idx)
+	}
+	if prev != nil && prev.ChunkSize != chunkSize {
+		prev = nil // indices would not line up; never guess across geometries
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		wg       sync.WaitGroup
+		next     atomic.Int64
+		mu       sync.Mutex
+		firstErr error
+	)
+	recordErr := func(err error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
 		}
-		b := buf[:ln]
-		if _, err := img.ReadAt(b, off); err != nil && err != io.EOF {
-			return nil, err
-		}
-		if isZero(b) {
-			continue
-		}
-		h, err := s.PutChunk(ctx, b)
-		if err != nil {
-			return nil, fmt.Errorf("chunk %d: %w", idx, err)
-		}
-		m.Chunks[strconv.Itoa(idx)] = h
+		mu.Unlock()
+		cancel()
+	}
+	for w := 0; w < chunkWorkers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, chunkSize)
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				i := int(next.Add(1) - 1)
+				if i >= len(jobs) {
+					return
+				}
+				idx := jobs[i]
+				off := int64(idx) * chunkSize
+				ln := chunkSize
+				if rem := size - off; rem < ln {
+					ln = rem
+				}
+				b := buf[:ln]
+				if _, err := img.ReadAt(b, off); err != nil && err != io.EOF {
+					recordErr(fmt.Errorf("chunk %d: %w", idx, err))
+					return
+				}
+				if isZero(b) {
+					continue
+				}
+				h := Hash(b)
+				if prev != nil && prev.Chunks[strconv.Itoa(idx)] == h {
+					// Unchanged since prev was published: already stored.
+					mu.Lock()
+					m.Chunks[strconv.Itoa(idx)] = h
+					mu.Unlock()
+					continue
+				}
+				if err := s.putChunkByHash(ctx, h, b); err != nil {
+					recordErr(fmt.Errorf("chunk %d: %w", idx, err))
+					return
+				}
+				mu.Lock()
+				m.Chunks[strconv.Itoa(idx)] = h
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := s.syncChunksDir(); err != nil {
+		return nil, err
 	}
 	return m, nil
+}
+
+// syncChunksDir issues one batched flush of the local chunk directory before
+// a manifest referencing its files is published. On a real remote there is
+// no local directory: the upload's completion is the flush. Per-chunk fsync
+// is deliberately not done; this runs once per BuildManifest (commit).
+func (s *Store) syncChunksDir() error {
+	if s.localChunks == "" {
+		return nil
+	}
+	d, err := os.Open(s.localChunks)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil // nothing was ever uploaded into it
+		}
+		return fmt.Errorf("sync chunks dir: %w", err)
+	}
+	defer d.Close()
+	if err := d.Sync(); err != nil {
+		return fmt.Errorf("sync chunks dir: %w", err)
+	}
+	return nil
 }
 
 // ApplyStats reports what ApplyManifest did. Wrote is the number of chunks
@@ -424,6 +597,21 @@ type ApplyStats struct {
 	BytesSkipped int64
 }
 
+// sortedChunkIndices returns the manifest's chunk indices in ascending
+// order. Map iteration order is random; dispatching (and therefore fetching
+// and writing) in index order keeps I/O sequential — on a spinning disk
+// that is the difference between streaming and seeking per chunk.
+func sortedChunkIndices(m *Manifest) []int {
+	idxs := make([]int, 0, len(m.Chunks))
+	for k := range m.Chunks {
+		if idx, err := strconv.Atoi(k); err == nil {
+			idxs = append(idxs, idx)
+		}
+	}
+	sort.Ints(idxs)
+	return idxs
+}
+
 // ApplyManifest materializes a manifest into a local image. Chunks already in
 // cacheDir are reused (so shared chunks are downloaded once per host).
 //
@@ -432,57 +620,100 @@ type ApplyStats struct {
 // performs zero chunk writes instead of rewriting the whole disk. Ranges the
 // manifest does not list are never touched, so a crash mid-apply can only
 // leave an old-or-new chunk behind — never a torn one — and the next apply
-// repairs it by the same comparison. Fetched bytes are always hash-verified
-// before they reach the image, so a corrupt cache entry (see GetChunk) can
-// never be written into a disk.
+// repairs it by the same comparison. Fetched bytes are hash-verified exactly
+// once, inside GetChunk on every path (local, cache hit, remote fetch),
+// before they reach the image, so a corrupt cache entry can never be written
+// into a disk; this function deliberately does not re-hash them. (The on-disk
+// comparison hash above is a different input — the image's current bytes.)
+//
+// Chunks are dispatched in ascending index order to at most chunkWorkers
+// goroutines, each with its own compare buffer; writes still land on
+// disjoint ranges, so a crash mid-apply keeps the old-or-new-chunk property.
 func (s *Store) ApplyManifest(ctx context.Context, m *Manifest, img *os.File, cacheDir string) (ApplyStats, error) {
 	var st ApplyStats
 	if m.ChunkSize <= 0 {
 		return st, fmt.Errorf("manifest has no chunk size")
 	}
-	buf := make([]byte, m.ChunkSize)
-	for idxStr, hash := range m.Chunks {
-		idx, err := strconv.Atoi(idxStr)
-		if err != nil {
-			continue
+	jobs := sortedChunkIndices(m)
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		wg       sync.WaitGroup
+		next     atomic.Int64
+		mu       sync.Mutex
+		firstErr error
+	)
+	recordErr := func(err error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
 		}
-		off := int64(idx) * m.ChunkSize
-		ln := m.ChunkSize
-		if rem := m.Size - off; rem < ln {
-			ln = rem
-		}
-		if ln <= 0 {
-			continue
-		}
-		b := buf[:ln]
-		n, err := img.ReadAt(b, off)
-		if err != nil && err != io.EOF {
-			return st, err
-		}
-		for i := n; i < len(b); i++ {
-			b[i] = 0
-		}
-		if Hash(b) == hash {
-			st.Skipped++
-			st.BytesSkipped += ln
-			continue
-		}
-		data, err := s.GetChunk(ctx, hash, cacheDir)
-		if err != nil {
-			return st, fmt.Errorf("chunk %d: %w", idx, err)
-		}
-		if Hash(data) != hash {
-			return st, fmt.Errorf("chunk %d: fetched bytes do not match their hash", idx)
-		}
-		if _, err := img.WriteAt(data, off); err != nil {
-			return st, err
-		}
-		st.Wrote++
-		st.BytesWritten += int64(len(data))
+		mu.Unlock()
+		cancel()
 	}
-	if cacheDir != "" {
-		_, _ = s.pruneCache(cacheDir)
+	for w := 0; w < chunkWorkers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, m.ChunkSize)
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				i := int(next.Add(1) - 1)
+				if i >= len(jobs) {
+					return
+				}
+				idx := jobs[i]
+				hash := m.Chunks[strconv.Itoa(idx)]
+				off := int64(idx) * m.ChunkSize
+				ln := m.ChunkSize
+				if rem := m.Size - off; rem < ln {
+					ln = rem
+				}
+				if ln <= 0 {
+					continue
+				}
+				b := buf[:ln]
+				n, err := img.ReadAt(b, off)
+				if err != nil && err != io.EOF {
+					recordErr(fmt.Errorf("chunk %d: %w", idx, err))
+					return
+				}
+				for j := n; j < len(b); j++ {
+					b[j] = 0
+				}
+				if Hash(b) == hash {
+					mu.Lock()
+					st.Skipped++
+					st.BytesSkipped += ln
+					mu.Unlock()
+					continue
+				}
+				data, err := s.GetChunk(ctx, hash, cacheDir)
+				if err != nil {
+					recordErr(fmt.Errorf("chunk %d: %w", idx, err))
+					return
+				}
+				// GetChunk has already verified data against hash (exactly
+				// once, on every path); writing it unverified is impossible.
+				if _, err := img.WriteAt(data, off); err != nil {
+					recordErr(fmt.Errorf("chunk %d: %w", idx, err))
+					return
+				}
+				mu.Lock()
+				st.Wrote++
+				st.BytesWritten += int64(len(data))
+				mu.Unlock()
+			}
+		}()
 	}
+	wg.Wait()
+	if firstErr != nil {
+		return st, firstErr
+	}
+	s.maybePruneCache(cacheDir)
 	return st, nil
 }
 

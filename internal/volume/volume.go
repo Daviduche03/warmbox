@@ -24,6 +24,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	rfs "github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/operations"
 
@@ -265,7 +267,7 @@ func (s *Store) baseManifest(ctx context.Context) (*cloudstore.Manifest, error) 
 	if err != nil {
 		return nil, err
 	}
-	m2, err := s.cs.BuildManifest(ctx, f, fi.Size(), s.chunkSize)
+	m2, err := s.cs.BuildManifest(ctx, f, fi.Size(), s.chunkSize, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -589,6 +591,15 @@ func (s *Store) recordApplied(name string, man *cloudstore.Manifest) {
 }
 
 // Commit uploads the local image's allocated chunks and refreshes the manifest.
+//
+// The previously published manifest is loaded first and handed to
+// BuildManifest: chunks whose hash is unchanged since that publish are
+// provably already stored, so their upload is skipped (the bytes are still
+// read and hashed to prove it). That manifest is only replaced after
+// BuildManifest has uploaded every changed chunk — and, for a local chunk
+// dir, flushed that dir once — so the published manifest never references a
+// chunk that is not durably stored. PutJSON publishes the manifest itself
+// atomically (temp name + move).
 func (s *Store) Commit(ctx context.Context, name string) error {
 	meta, err := s.Get(ctx, name)
 	if err != nil {
@@ -599,7 +610,8 @@ func (s *Store) Commit(ctx context.Context, name string) error {
 		return err
 	}
 	defer img.Close()
-	m, err := s.cs.BuildManifest(ctx, img, meta.Size, meta.ChunkSize)
+	prev, _ := s.Manifest(ctx, name) // nil on first commit: upload everything
+	m, err := s.cs.BuildManifest(ctx, img, meta.Size, meta.ChunkSize, prev)
 	if err != nil {
 		return err
 	}
@@ -752,23 +764,136 @@ func createSparse(path string, size int64) error {
 }
 
 // cloneFile makes a copy-on-write clone when the filesystem supports it
-// (APFS "cp -c"), otherwise a full copy.
+// (APFS clonefile via "cp -c", the darwin equivalent of FICLONE/reflink),
+// otherwise a sparse-aware copy: only allocated extents are copied and the
+// holes stay holes, so cloning a mostly-empty image does not allocate the
+// whole disk. Either way dst is synced and its parent directory is synced
+// before returning — Create records the volume as applied (matching the
+// cloned manifest) only after cloneFile returns, and an unsynced clone
+// would let a crash/power loss resurrect a sidecar that claims bytes the
+// image file no longer provably holds.
 func cloneFile(src, dst string) error {
 	if err := exec.Command("cp", "-c", src, dst).Run(); err == nil {
-		return nil
+		return syncFileAndDir(dst)
 	}
+	return cloneFileSparse(src, dst)
+}
+
+// cloneFileSparse is cloneFile's non-CoW fallback: copy allocated extents
+// only (SEEK_DATA/SEEK_HOLE; a full streaming copy when the filesystem
+// cannot report holes), truncate to the source size so trailing holes keep
+// the right size without allocating, then sync the file and its parent dir.
+func cloneFileSparse(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
+	fi, err := in.Stat()
+	if err != nil {
+		return err
+	}
 	out, err := os.Create(dst)
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
+	if err := copyAllocatedExtents(in, out, fi.Size()); err != nil {
 		out.Close()
 		return err
 	}
-	return out.Close()
+	if err := out.Truncate(fi.Size()); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return syncParentDir(dst)
+}
+
+// copyAllocatedExtents copies only the allocated extents of in (size bytes)
+// to out at the same offsets, leaving holes as holes. If the filesystem
+// cannot report extents it falls back to a plain sequential copy.
+func copyAllocatedExtents(in, out *os.File, size int64) error {
+	fd := int(in.Fd())
+	buf := make([]byte, 4<<20)
+	off := int64(0)
+	for off < size {
+		data, err := unix.Seek(fd, off, unix.SEEK_DATA)
+		if err != nil {
+			if errors.Is(err, unix.ENXIO) {
+				return nil // nothing allocated from off onward
+			}
+			if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) {
+				// Cannot report holes on this filesystem: copy everything.
+				if _, err := in.Seek(0, io.SeekStart); err != nil {
+					return err
+				}
+				_, err := io.CopyBuffer(out, in, buf)
+				return err
+			}
+			return err
+		}
+		hole, err := unix.Seek(fd, data, unix.SEEK_HOLE)
+		if err != nil {
+			hole = size
+		}
+		if hole > size {
+			hole = size
+		}
+		if hole <= data {
+			hole = data + 1
+		}
+		for pos := data; pos < hole; {
+			ln := int64(len(buf))
+			if rem := hole - pos; rem < ln {
+				ln = rem
+			}
+			n, err := in.ReadAt(buf[:ln], pos)
+			if n > 0 {
+				if _, werr := out.WriteAt(buf[:n], pos); werr != nil {
+					return werr
+				}
+			}
+			if err != nil && err != io.EOF {
+				return err
+			}
+			if n == 0 {
+				break
+			}
+			pos += int64(n)
+		}
+		off = hole
+	}
+	return nil
+}
+
+// syncFileAndDir fsyncs path and its parent directory.
+func syncFileAndDir(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return syncParentDir(path)
+}
+
+func syncParentDir(path string) error {
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }

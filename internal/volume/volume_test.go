@@ -125,6 +125,76 @@ func TestGrowFromBase(t *testing.T) {
 	}
 }
 
+// The sparse fallback clone must reproduce allocated extents (and the exact
+// size, holes included) without depending on CoW support: exercise
+// cloneFileSparse directly so the path runs even where "cp -c" succeeds.
+func TestCloneFileSparse(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src.img")
+	dst := filepath.Join(root, "sub", "dst.img")
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(src, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const size = 8 << 20
+	if err := f.Truncate(size); err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte{0x5A}, 4096)
+	tail := bytes.Repeat([]byte{0xA5}, 100)
+	if _, err := f.WriteAt(payload, 2<<20); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(tail, size-int64(len(tail))); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	if err := cloneFileSparse(src, dst); err != nil {
+		t.Fatalf("cloneFileSparse: %v", err)
+	}
+	fi, err := os.Stat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() != size {
+		t.Fatalf("cloned size = %d, want %d", fi.Size(), size)
+	}
+	gotAll, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotAll[2<<20:2<<20+len(payload)], payload) {
+		t.Fatal("allocated extent not copied")
+	}
+	if !bytes.Equal(gotAll[size-int64(len(tail)):], tail) {
+		t.Fatal("tail extent not copied")
+	}
+	if !bytes.Equal(gotAll[:1<<20], make([]byte, 1<<20)) {
+		t.Fatal("hole region is not zero")
+	}
+
+	// cloneFile itself (CoW fast path or sparse fallback) must also work and
+	// leave a synced, readable image.
+	dst2 := filepath.Join(root, "dst2.img")
+	if err := cloneFile(src, dst2); err != nil {
+		t.Fatalf("cloneFile: %v", err)
+	}
+	got2, err := os.ReadFile(dst2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotAll, got2) {
+		t.Fatal("cloneFile result differs from sparse clone")
+	}
+}
+
 func TestAttachLock(t *testing.T) {
 	s := NewStore(nil, "volumes", t.TempDir(), "", 0)
 	if err := s.Attach("v", "vm1"); err != nil {
