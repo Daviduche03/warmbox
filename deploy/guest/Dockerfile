@@ -35,7 +35,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /warmbox-agent .
 # This is the one dependency that needs a C toolchain, which is why it is its
 # own stage: the build tools stay out of the runtime image.
 FROM alpine:3.22 AS voxlbuild
-ARG VOXL_VERSION=0.3.2
+ARG VOXL_VERSION=0.4.1
 RUN apk add --no-cache \
         rust cargo pkgconf musl-dev linux-headers \
         clang20 clang20-dev clang20-libclang llvm20-dev \
