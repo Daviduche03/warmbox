@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
 	Dialog,
@@ -36,7 +36,13 @@ type Props = {
  * completed create always comes back to a clean form, exactly as before.
  */
 export function NewDesktopDialog({ open, onClose }: Props) {
-	const { images, imageMeta, status, volumes, refresh } = useStore();
+	const { images, imageMeta, status, volumes, refresh, refreshImages } = useStore();
+
+	// Images aren't in the global poll; refresh the list each time the
+	// dialog opens so host-side installs show up without a page reload.
+	useEffect(() => {
+		if (open) void refreshImages();
+	}, [open, refreshImages]);
 	const [image, setImage] = useState<string>("");
 	const [allow, setAllow] = useState<string>("");
 	const [deny, setDeny] = useState<string>("");

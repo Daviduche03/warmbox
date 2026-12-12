@@ -1,0 +1,1 @@
+import{r as e}from"./rolldown-runtime-hePW80VL.js";import{tt as t}from"./vendor-radix-BGcn7Lla.js";var n=e(t(),1),r=450;function i(){let[e,t]=(0,n.useState)(!1);return{pending:e,run:(0,n.useCallback)(async e=>{t(!0);let n=Date.now();try{await e()}finally{let e=Date.now()-n;e<r&&await new Promise(t=>setTimeout(t,r-e)),t(!1)}},[])}}export{i as t};

@@ -1,19 +1,48 @@
-import { useEffect } from "react";
+import { Suspense, lazy, useEffect } from "react";
 import { StoreProvider } from "@/lib/stores";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { AppShell } from "@/components/layout/app-shell";
 import { AuthGate } from "@/modules/auth/auth-gate";
-import { Dashboard } from "@/modules/dashboard/dashboard.page";
 import { EmptyState } from "@/components/empty-state";
+import { Spinner } from "@/components/spinner";
 import { installRouter, useRoute } from "@/lib/router";
-import { DesktopsPage } from "@/modules/desktops/desktops.page";
-import { VolumesPage } from "@/modules/volumes/volumes.page";
-import { SnapshotsPage } from "@/modules/snapshots/snapshots.page";
-import { ImagesPage } from "@/modules/images/images.page";
-import { ActivityPage } from "@/modules/activity/activity.page";
-import { SettingsPage } from "@/modules/settings/settings.page";
-import { SetupPage } from "@/modules/setup/setup.page";
 import { LoginPage } from "@/modules/auth/login.page";
+
+// Route pages load on demand. Dashboard in particular must stay out of the
+// entry chunk: it is the only route that pulls recharts, and the login/setup
+// screens render before there is a session to show charts to.
+const Dashboard = lazy(() =>
+	import("@/modules/dashboard/dashboard.page").then((m) => ({ default: m.Dashboard })),
+);
+const DesktopsPage = lazy(() =>
+	import("@/modules/desktops/desktops.page").then((m) => ({ default: m.DesktopsPage })),
+);
+const VolumesPage = lazy(() =>
+	import("@/modules/volumes/volumes.page").then((m) => ({ default: m.VolumesPage })),
+);
+const SnapshotsPage = lazy(() =>
+	import("@/modules/snapshots/snapshots.page").then((m) => ({ default: m.SnapshotsPage })),
+);
+const ImagesPage = lazy(() =>
+	import("@/modules/images/images.page").then((m) => ({ default: m.ImagesPage })),
+);
+const ActivityPage = lazy(() =>
+	import("@/modules/activity/activity.page").then((m) => ({ default: m.ActivityPage })),
+);
+const SettingsPage = lazy(() =>
+	import("@/modules/settings/settings.page").then((m) => ({ default: m.SettingsPage })),
+);
+const SetupPage = lazy(() =>
+	import("@/modules/setup/setup.page").then((m) => ({ default: m.SetupPage })),
+);
+
+function RouteFallback() {
+	return (
+		<div className="flex min-h-40 items-center justify-center">
+			<Spinner className="size-5 text-muted-foreground" />
+		</div>
+	);
+}
 
 function NotFound({ path }: { path: string }) {
 	return (
@@ -61,7 +90,9 @@ export default function App() {
 			<TooltipProvider>
 				<AuthGate>
 					<AppShell>
-						<Routes />
+						<Suspense fallback={<RouteFallback />}>
+							<Routes />
+						</Suspense>
 					</AppShell>
 				</AuthGate>
 			</TooltipProvider>

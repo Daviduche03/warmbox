@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { DownloadSimple as DownloadIcon } from "@phosphor-icons/react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -102,7 +102,19 @@ function ActionCell({
 }
 
 export function ImagesPage() {
-	const { images, catalogue, me, status } = useStore();
+	const { images, catalogue, me, status, refreshImages } = useStore();
+
+	// Images are not in the global poll; fetch on mount, and keep fetching
+	// only while a download is in flight so progress stays live.
+	useEffect(() => {
+		void refreshImages();
+	}, [refreshImages]);
+	const pulling = catalogue.some((row) => row.state === "pulling");
+	useEffect(() => {
+		if (!pulling) return;
+		const timer = window.setInterval(() => void refreshImages(), 5000);
+		return () => window.clearInterval(timer);
+	}, [pulling, refreshImages]);
 	const defaultImage = status?.default_image;
 	const [error, setError] = useState<string>();
 	const { pending: busy, run } = usePending();
@@ -119,6 +131,7 @@ export function ImagesPage() {
 		await run(async () => {
 			try {
 				await api.pullImage(name);
+				await refreshImages();
 			} catch (e) {
 				setError(
 					e instanceof Error ? `Could not start the download: ${e.message}` : "Could not start the download",

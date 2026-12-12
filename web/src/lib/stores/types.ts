@@ -53,4 +53,9 @@ export interface Store {
   /** True when no account exists yet — the app shows setup instead of login. */
   needsSetup: boolean;
   refresh: () => Promise<void>;
+  /**
+   * Fetch the image list/catalogue on demand. Images are not part of the
+   * steady-state poll; the pages and dialogs that need them call this.
+   */
+  refreshImages: () => Promise<void>;
 }
