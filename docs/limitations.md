@@ -38,11 +38,17 @@ against someone who already has the desktop.
 The default console is **voxl**: H.264 over a WebSocket, decoded by the
 browser's WebCodecs. It carries keyboard, mouse, clipboard and scrolling.
 
-The fallback is noVNC, which the daemon still serves — an image built before
-voxl has no streamer, and a browser without WebCodecs cannot decode one. Over
-that fallback **keystrokes do not reach the guest**: the VNC server accepts the
-key events and then drops them before they reach the X server, while the same
-keystrokes work over the agent's own channel.
+The classic noVNC console is therefore no longer the silent fallback. The
+daemon serves it only where it is the sole console that can exist — a raw
+ISO boot (QEMU host VNC; a stock OS runs no voxl) and EFI images such as
+omarchy (wayvnc, no voxl) — or when explicitly requested with `?classic=1`
+(images built before voxl, browsers without WebCodecs). A voxl-capable image
+whose streamer is down gets an explicit streamer-down page with a link to
+the classic console, instead of quietly landing on one that cannot type.
+Over that classic console **keystrokes do not reach the guest**: the VNC
+server accepts the key events and then drops them before they reach the X
+server, while the same keystrokes work over the agent's own channel and in
+the voxl console.
 
 This was checked rather than assumed: the RFB bytes on the wire are correct,
 pointer events and screen updates work, `xdotool` (XTEST) types into the

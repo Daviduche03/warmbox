@@ -1257,9 +1257,41 @@ or start something long-lived with <code>/runs</code>.</p>
 <p><a href="/desktops">Back to desktops</a></p>
 </main></body></html>`
 
-// dash serves the short desktop URL: voxl when the guest runs it, noVNC
-// otherwise. `?classic=1` asks for the noVNC console explicitly, which is also
-// what a browser without WebCodecs needs. A request that still carries ?token=
+// voxlDownHTML is what /d/ shows for a voxl-capable image whose streamer is
+// not answering. The classic console used to be the silent fallback here,
+// but on TigerVNC guests its keyboard path is broken (see
+// docs/limitations.md), so a silent fallback hands the user a desktop they
+// can watch but not drive. Say so instead, and keep the classic console one
+// explicit click away for images built before voxl existed.
+const voxlDownHTML = `<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>warmbox</title>
+<style>html,body{margin:0;height:100%%;background:#111;color:#c9d1d9;font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main{max-width:34rem;margin:0 auto;padding:14vh 1.5rem 0}
+h1{font-size:1.05rem;font-weight:600;color:#fff;margin:0 0 .6rem}
+p{margin:0 0 .8rem}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:#1c2128;padding:.1rem .35rem;border-radius:.25rem}
+a{color:#58a6ff}</style></head>
+<body><main>
+<h1>The screen streamer is not answering</h1>
+<p><code>%s</code> should stream with voxl (H.264), but nothing is
+listening on its streaming port. The guest may still be booting, the
+streamer may have failed to start, or this image predates voxl. Check the
+guest log (<code>/var/log/voxl.log</code>) via the agent API.</p>
+<p><a href="/d/%s">Retry</a> &middot;
+<a href="/d/%s?classic=1">Open the classic console instead</a></p>
+<p>The classic console shows the desktop, but on these images its keyboard
+does not reach the guest — typing works over the agent API
+(<code>POST /api/desktops/%s/input</code>) or in voxl once it is up.</p>
+</main></body></html>`
+
+// dash serves the short desktop URL. Voxl is the default console for
+// voxl-capable images. The classic noVNC console is used only when it is
+// the sole console that can exist — a raw ISO boot (QEMU host VNC; a stock
+// OS runs no streamer), an EFI image such as omarchy (wayvnc, no voxl) —
+// or when ?classic=1 asks for it explicitly (older images, browsers
+// without WebCodecs). A voxl-capable image whose streamer is down gets an
+// explicit streamer-down page rather than a silent fallback to the
+// broken-keyboard classic console. A request that still carries ?token=
 // is redirected to the bare path only when a login cookie already proves the
 // session — otherwise the query token IS the credential (API tokens don't set
 // cookies) and stripping it would lock the client out.
@@ -1286,15 +1318,23 @@ func (s *Server) dash(w http.ResponseWriter, r *http.Request) {
 	// A raw ISO runs no voxl streamer (and no agent that could start one):
 	// force the noVNC branch and skip the probe entirely. vmIsRaw is
 	// first so the short-circuit never evaluates voxlUp for a raw VM.
-	if vmIsRaw(vm) || r.URL.Query().Get("classic") != "" || !s.voxlUp(r.Context(), vm) {
-		if pass != "" {
-			src += "&password=" + url.QueryEscape(pass)
-		}
-	} else {
+	raw := vmIsRaw(vm)
+	classic := raw || r.URL.Query().Get("classic") != ""
+	if !classic && s.voxlUp(r.Context(), vm) {
 		src = "/voxl/" + id + "/"
 		if pass != "" {
 			src += "?token=" + url.QueryEscape(pass)
 		}
+	} else if !classic && vm.ImageKind != "efi" {
+		// Voxl-capable image, streamer down: do not silently fall back to
+		// the classic console (broken keyboard on TigerVNC guests). EFI
+		// images (omarchy/wayvnc) have no voxl at all, so classic remains
+		// their only console and falls through below.
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprintf(w, voxlDownHTML, id, id, id, id)
+		return
+	} else if pass != "" {
+		src += "&password=" + url.QueryEscape(pass)
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	fmt.Fprintf(w, consoleHTML, src)

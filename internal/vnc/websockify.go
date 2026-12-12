@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -47,18 +48,9 @@ func Proxy(w http.ResponseWriter, r *http.Request, target string, log io.Writer)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		buf := make([]byte, 32*1024)
-		for {
-			n, err := conn.Read(buf)
-			if n > 0 {
-				if werr := ws.WriteMessage(websocket.BinaryMessage, buf[:n]); werr != nil {
-					return
-				}
-			}
-			if err != nil {
-				return
-			}
-		}
+		pumpConnToWS(conn, func(b []byte) error {
+			return ws.WriteMessage(websocket.BinaryMessage, b)
+		})
 	}()
 
 	for {
@@ -72,4 +64,94 @@ func Proxy(w http.ResponseWriter, r *http.Request, target string, log io.Writer)
 	}
 	conn.Close()
 	<-done
+}
+
+// pumpConnToWS forwards conn -> WebSocket, coalescing trickle reads into
+// fewer, larger messages. RFB traffic from a busy desktop arrives as a mix
+// of bulk framebuffer updates (fill a read buffer instantly) and small
+// damage/keyboard-adjacent packets; one WebSocket frame + flush per tiny
+// read costs a syscall pair per packet and, under sustained motion, lets
+// stale frames queue ahead of fresh ones. Accumulating up to coalesceMax
+// bytes or coalesceWindow of latency bounds the added delay at 5ms while
+// cutting message count by an order of magnitude at trickle rates. The
+// browser -> guest direction in Proxy is deliberately NOT coalesced:
+// input latency matters more than message count there.
+const (
+	coalesceMax    = 256 * 1024
+	coalesceWindow = 5 * time.Millisecond
+	pumpReadSize   = 64 * 1024
+	pumpQueue      = 32
+)
+
+func pumpConnToWS(conn io.Reader, writeMsg func([]byte) error) {
+	chunks := make(chan []byte, pumpQueue)
+	go func() {
+		defer close(chunks)
+		buf := make([]byte, pumpReadSize)
+		for {
+			n, err := conn.Read(buf)
+			if n > 0 {
+				cp := make([]byte, n)
+				copy(cp, buf[:n])
+				select {
+				case chunks <- cp:
+				default:
+					// Queue full: the guest is producing faster than the
+					// browser drains. Block rather than drop bytes — RFB
+					// is a byte stream and dropping corrupts the frame
+					// protocol. Backpressure propagates to the guest's
+					// socket buffers, which is where it belongs.
+					chunks <- cp
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	var pending []byte
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	flush := func() bool {
+		if len(pending) == 0 {
+			return true
+		}
+		if err := writeMsg(pending); err != nil {
+			return false
+		}
+		pending = pending[:0]
+		if timer != nil {
+			timer.Stop()
+			timerC = nil
+		}
+		return true
+	}
+	for {
+		select {
+		case b, ok := <-chunks:
+			if !ok {
+				flush()
+				return
+			}
+			pending = append(pending, b...)
+			if len(pending) >= coalesceMax {
+				if !flush() {
+					return
+				}
+			} else if timerC == nil {
+				if timer == nil {
+					timer = time.NewTimer(coalesceWindow)
+				} else {
+					timer.Reset(coalesceWindow)
+				}
+				timerC = timer.C
+			}
+		case <-timerC:
+			timerC = nil
+			if !flush() {
+				return
+			}
+		}
+	}
 }

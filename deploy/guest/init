@@ -315,14 +315,19 @@ else
                [ -S "$XDG_RUNTIME_DIR/pulse/native" ]; then
                 AUDIO="--audio-enabled=true"
             fi
+            # --adaptive-threads: encode on one thread, fan out only under
+            # sustained heavy motion. On a 2-vCPU guest the fixed thread
+            # count would otherwise compete with the guest's own workload
+            # (builds) for the whole session; a static desktop encodes on
+            # a single thread and bursts borrow cores only while moving.
             if [ "$VNC_AUTH" = "1" ] && [ -n "$VNCPASS" ]; then
                 # shellcheck disable=SC2086
                 VOXL_PASSWORD="$VNCPASS" voxl --addr 0.0.0.0 --port 6901 $AUDIO \
-                    >/var/log/voxl.log 2>&1 &
+                    --adaptive-threads >/var/log/voxl.log 2>&1 &
             else
                 # shellcheck disable=SC2086
                 voxl --addr 0.0.0.0 --port 6901 --enable-basic-auth=false $AUDIO \
-                    >/var/log/voxl.log 2>&1 &
+                    --adaptive-threads >/var/log/voxl.log 2>&1 &
             fi
             i=0
             while [ $i -lt 50 ]; do
