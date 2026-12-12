@@ -481,10 +481,14 @@ func (d *DB) GetAPITokenOwner(tokenHash string) (string, error) {
 	return userID, nil
 }
 
-// TouchAPIToken records last use. Best effort — callers ignore errors.
+// TouchAPIToken records last use, at most once a minute per token: a CLI
+// polling every second must not turn into a database write on every request.
+// Best effort — callers ignore errors.
 func (d *DB) TouchAPIToken(tokenHash string) {
-	_, _ = d.db.Exec(`UPDATE api_tokens SET last_used_at = ? WHERE token_hash = ?`,
-		format(now()), tokenHash)
+	t := now()
+	_, _ = d.db.Exec(`UPDATE api_tokens SET last_used_at = ?
+		WHERE token_hash = ? AND last_used_at < ?`,
+		format(t), tokenHash, format(t.Add(-time.Minute)))
 }
 
 // DeleteAPIToken revokes one token. userID scopes the delete unless empty.

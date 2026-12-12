@@ -141,14 +141,20 @@ func (s *Server) ctxForUser(r *http.Request, userID, workspaceID string) (*authC
 	if err != nil {
 		return nil, false
 	}
+	role := ""
+	haveRole := false
 	if want := r.Header.Get("X-Workspace-ID"); want != "" {
-		if _, err := s.catalog.GetMembership(want, userID); err == nil {
+		if got, err := s.catalog.GetMembership(want, userID); err == nil {
 			workspaceID = want
+			role, haveRole = got, true
 		}
 	}
-	role, err := s.catalog.GetMembership(workspaceID, userID)
-	if err != nil {
-		return nil, false
+	if !haveRole {
+		got, err := s.catalog.GetMembership(workspaceID, userID)
+		if err != nil {
+			return nil, false
+		}
+		role = got
 	}
 	return &authCtx{
 		userID: u.ID, email: u.Email, name: u.Name,
@@ -260,6 +266,12 @@ func (l *rateLimiter) allow(key string) bool {
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	// Expired hits are only pruned for the key that comes back, so distinct
+	// client IPs would otherwise accumulate forever. Sweep once the map is
+	// large.
+	if len(l.hits) > 1024 {
+		l.sweep(now)
+	}
 	kept := l.hits[key][:0]
 	for _, t := range l.hits[key] {
 		if now.Sub(t) < l.window {
@@ -272,6 +284,25 @@ func (l *rateLimiter) allow(key string) bool {
 	}
 	l.hits[key] = append(kept, now)
 	return true
+}
+
+// sweep drops keys whose hits have all aged out of the window. The caller
+// holds l.mu.
+func (l *rateLimiter) sweep(now time.Time) {
+	for k, ts := range l.hits {
+		n := 0
+		for _, t := range ts {
+			if now.Sub(t) < l.window {
+				ts[n] = t
+				n++
+			}
+		}
+		if n == 0 {
+			delete(l.hits, k)
+		} else {
+			l.hits[k] = ts[:n]
+		}
+	}
 }
 
 var (
@@ -527,11 +558,10 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusUnauthorized, "invalid_request", "unauthorized", nil)
 		return
 	}
-	u, err := s.catalog.GetUserByID(ac.userID)
-	if err != nil {
-		writeErr(w, r, http.StatusUnauthorized, "invalid_request", "unauthorized", nil)
-		return
-	}
+	// The middleware already loaded this user and their role in the active
+	// workspace, so reuse it; only the workspace list (which the identity
+	// does not carry, and this response embeds) is fetched here.
+	u := &catalog.User{ID: ac.userID, Name: ac.name, Email: ac.email}
 	memberships, _ := s.catalog.MembershipsForUser(u.ID)
 	var ws *catalog.Workspace
 	for _, x := range memberships {
@@ -539,14 +569,18 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 			ws = x
 		}
 	}
+	role := ac.role
 	if ws == nil && len(memberships) > 0 {
 		ws = memberships[0]
+		role, _ = s.catalog.GetMembership(ws.ID, u.ID)
 	}
 	if ws == nil {
 		writeErr(w, r, http.StatusForbidden, "invalid_request", "account has no workspace", nil)
 		return
 	}
-	role, _ := s.catalog.GetMembership(ws.ID, u.ID)
+	if role == "" {
+		role, _ = s.catalog.GetMembership(ws.ID, u.ID)
+	}
 	writeJSON(w, http.StatusOK, meShape(u, ws, role, memberships))
 }
 

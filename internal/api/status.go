@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"time"
 
-	"warmbox/internal/catalog"
 	"warmbox/internal/update"
 )
 
@@ -86,25 +85,22 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		out.Images = []string{}
 	}
 	if s.catalog != nil {
-		listVols := s.catalog.ListVolumes
-		if !admin {
-			listVols = func() ([]*catalog.Volume, error) {
-				return s.catalog.ListVolumesInWorkspace(ws)
+		// Counts only: /api/status is polled, so it must not load whole tables
+		// just to take their length.
+		if admin {
+			if n, err := s.catalog.CountVolumes(); err == nil {
+				out.Volumes = n
 			}
-		}
-		if vs, err := listVols(); err == nil {
-			out.Volumes = len(vs)
-		}
-		listSnaps := func() ([]*catalog.Snapshot, error) {
-			return s.catalog.ListSnapshots("")
-		}
-		if !admin {
-			listSnaps = func() ([]*catalog.Snapshot, error) {
-				return s.catalog.ListSnapshotsInWorkspace(ws, "")
+			if n, err := s.catalog.CountSnapshots(); err == nil {
+				out.Snapshots = n
 			}
-		}
-		if sn, err := listSnaps(); err == nil {
-			out.Snapshots = len(sn)
+		} else {
+			if n, err := s.catalog.CountVolumesInWorkspace(ws); err == nil {
+				out.Volumes = n
+			}
+			if n, err := s.catalog.CountSnapshotsInWorkspace(ws); err == nil {
+				out.Snapshots = n
+			}
 		}
 	} else if s.volumes != nil {
 		if vs, err := s.volumes.List(r.Context()); err == nil {

@@ -15,7 +15,7 @@ IMAGE_NAME ?= xfce
 ## build: compile the warmbox binary (embeds the committed web/dist).
 ## CGO off keeps it a static, portable binary (and avoids SDK/toolchain drift).
 build:
-	CGO_ENABLED=0 go build -ldflags "-X main.version=$(VERSION)" -o $(BINARY) ./cmd/warmbox
+	CGO_ENABLED=0 go build -ldflags "-s -w -X main.version=$(VERSION)" -o $(BINARY) ./cmd/warmbox
 
 ## web: build the dashboard SPA into web/dist
 web:

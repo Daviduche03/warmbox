@@ -196,6 +196,8 @@ CREATE TABLE IF NOT EXISTS desktop_deadlines (
     desktop_id TEXT PRIMARY KEY,
     expires_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_desktop_deadlines_expires ON desktop_deadlines(expires_at);
+CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency(created_at);
 `)
 	return err
 }
@@ -276,6 +278,22 @@ func (d *DB) ListVolumesInWorkspace(workspaceID string) ([]*Volume, error) {
 		out = append(out, v)
 	}
 	return out, rows.Err()
+}
+
+// CountVolumes reports how many volumes exist, without loading them all.
+func (d *DB) CountVolumes() (int, error) {
+	var n int
+	err := d.db.QueryRow(`SELECT COUNT(*) FROM volumes`).Scan(&n)
+	return n, err
+}
+
+// CountVolumesInWorkspace counts the volumes visible to a workspace — its own
+// plus legacy untagged rows — matching ListVolumesInWorkspace.
+func (d *DB) CountVolumesInWorkspace(workspaceID string) (int, error) {
+	var n int
+	err := d.db.QueryRow(`SELECT COUNT(*) FROM volumes
+		WHERE workspace_id = '' OR workspace_id = ?`, workspaceID).Scan(&n)
+	return n, err
 }
 
 // DeleteVolume removes a volume record.
@@ -411,6 +429,23 @@ func (d *DB) ListSnapshots(volume string) ([]*Snapshot, error) {
 		out = append(out, s)
 	}
 	return out, rows.Err()
+}
+
+// CountSnapshots reports how many snapshots exist, without loading them all.
+func (d *DB) CountSnapshots() (int, error) {
+	var n int
+	err := d.db.QueryRow(`SELECT COUNT(*) FROM snapshots`).Scan(&n)
+	return n, err
+}
+
+// CountSnapshotsInWorkspace counts the snapshots visible to a workspace — its
+// own plus legacy untagged rows — matching ListSnapshotsInWorkspace with no
+// volume filter.
+func (d *DB) CountSnapshotsInWorkspace(workspaceID string) (int, error) {
+	var n int
+	err := d.db.QueryRow(`SELECT COUNT(*) FROM snapshots
+		WHERE workspace_id = '' OR workspace_id = ?`, workspaceID).Scan(&n)
+	return n, err
 }
 
 // DeleteSnapshot removes a snapshot record.

@@ -85,28 +85,148 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 			"could not encode the response", nil)
 		return
 	}
-	if obj, ok := asObject(body); ok {
-		obj["ok"] = json.RawMessage("true")
-		if body, err = json.Marshal(obj); err != nil {
-			writeErr(w, nil, http.StatusInternalServerError, "internal_error",
-				"could not encode the response", nil)
-			return
-		}
-	}
+	body = withOK(body)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_, _ = w.Write(body)
 	_, _ = w.Write([]byte("\n"))
 }
 
-// asObject re-reads an encoded body as a JSON object, so a field can be added
-// to it. A body that is not an object (an array, a bare string) is left alone.
-func asObject(body []byte) (map[string]json.RawMessage, bool) {
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
-		return nil, false
+// withOK splices "ok": true into a marshalled JSON object body in a single
+// pass, without a decode/re-encode round trip. A body that already carries a
+// top-level "ok" has its value replaced, so existing callers that pass one
+// keep the old overwrite semantics. A body that is not an object (an array, a
+// bare string) is left alone.
+func withOK(body []byte) []byte {
+	if len(body) == 0 || body[0] != '{' {
+		return body
 	}
-	return obj, true
+	if start, end, ok := okValueSpan(body); ok {
+		out := make([]byte, 0, len(body)+len("true"))
+		out = append(out, body[:start]...)
+		out = append(out, "true"...)
+		out = append(out, body[end:]...)
+		return out
+	}
+	if len(body) == 2 { // {}
+		return []byte(`{"ok":true}`)
+	}
+	out := make([]byte, 0, len(body)+len(`{"ok":true,`))
+	out = append(out, `{"ok":true,`...)
+	out = append(out, body[1:]...)
+	return out
+}
+
+// okValueSpan returns the [start,end) span of the value of a top-level "ok"
+// key in a marshalled JSON object body. The body came from json.Marshal, so
+// it is valid JSON, and a plain "ok" key marshals as the literal `"ok"`.
+func okValueSpan(body []byte) (int, int, bool) {
+	depth := 0
+	inStr := false
+	esc := false
+	strStart := 0
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if inStr {
+			if esc {
+				esc = false
+				continue
+			}
+			switch c {
+			case '\\':
+				esc = true
+			case '"':
+				inStr = false
+				if depth != 1 || string(body[strStart+1:i]) != "ok" {
+					continue
+				}
+				// A key is followed by ':'; a value string is not.
+				j := i + 1
+				for j < len(body) && (body[j] == ' ' || body[j] == '\t') {
+					j++
+				}
+				if j >= len(body) || body[j] != ':' {
+					continue
+				}
+				j++
+				for j < len(body) && (body[j] == ' ' || body[j] == '\t') {
+					j++
+				}
+				return j, valueEnd(body, j), true
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+			strStart = i
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+		}
+	}
+	return 0, 0, false
+}
+
+// valueEnd returns the index just past the JSON value starting at i in a
+// marshalled body: a balanced object/array, a string, or a bare literal.
+func valueEnd(body []byte, i int) int {
+	if i >= len(body) {
+		return i
+	}
+	switch body[i] {
+	case '{', '[':
+		depth := 0
+		inStr := false
+		esc := false
+		for ; i < len(body); i++ {
+			c := body[i]
+			if inStr {
+				if esc {
+					esc = false
+				} else if c == '\\' {
+					esc = true
+				} else if c == '"' {
+					inStr = false
+				}
+				continue
+			}
+			switch c {
+			case '"':
+				inStr = true
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1
+				}
+			}
+		}
+		return len(body)
+	case '"':
+		esc := false
+		for i++; i < len(body); i++ {
+			if esc {
+				esc = false
+			} else if body[i] == '\\' {
+				esc = true
+			} else if body[i] == '"' {
+				return i + 1
+			}
+		}
+		return len(body)
+	default: // number, true, false, null: runs to the next , } or ]
+		for i < len(body) {
+			switch body[i] {
+			case ',', '}', ']':
+				return i
+			}
+			i++
+		}
+		return len(body)
+	}
 }
 
 // writeErr sends a failure in the envelope. The code is the machine-readable

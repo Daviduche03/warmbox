@@ -63,15 +63,28 @@ func (s *Server) StartExpiryReaper(ctx context.Context) {
 	go func() {
 		tick := time.NewTicker(30 * time.Second)
 		defer tick.Stop()
+		// Idempotency answers older than a day are history, but a DELETE scan
+		// every 30s tick is wasted work; hourly is plenty. One pass at startup
+		// catches up after downtime.
+		s.pruneIdempotency()
+		prune := time.NewTicker(time.Hour)
+		defer prune.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-tick.C:
 				s.expireDesktops()
+			case <-prune.C:
+				s.pruneIdempotency()
 			}
 		}
 	}()
+}
+
+// pruneIdempotency drops idempotency answers older than a day.
+func (s *Server) pruneIdempotency() {
+	_, _ = s.catalog.PruneIdempotency(time.Now().Add(-24 * time.Hour))
 }
 
 // expireDesktops stops the desktops whose deadline has passed. A desktop that
@@ -96,15 +109,11 @@ func (s *Server) expireDesktops() {
 		if err := s.mgr.Destroy(id); err == nil {
 			_ = s.catalog.DeleteDesktop(id)
 			_ = s.catalog.ClearDesktopDeadline(id)
+			s.deletePolicy(id)
 			if s.log != nil {
 				s.log.Write([]byte("api: desktop " + id + " reached its time limit and was stopped\n"))
 			}
 		}
-	}
-	// Idempotency answers are history: a key older than a day is not worth
-	// keeping, and the table would otherwise grow without bound.
-	if _, err := s.catalog.PruneIdempotency(time.Now().Add(-24 * time.Hour)); err != nil {
-		return
 	}
 }
 
