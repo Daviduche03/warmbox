@@ -1181,6 +1181,23 @@ func (s *Server) createWithVolume(w http.ResponseWriter, r *http.Request, name, 
 			return
 		}
 	}
+	// Fast path: a hibernated desktop already holds this volume. Wake it
+	// from its checkpoint (~1s) instead of preparing the volume and cold
+	// booting a new desktop. The hibernated record keeps the volume lease,
+	// so this must run before lockVolume below.
+	if woken, found, werr := s.mgr.WakeForVolume(s.canonicalImageName(imageName), name, ws); werr != nil && !found {
+		writeErr(w, r, http.StatusConflict, "hibernated_image_mismatch", werr.Error(), nil)
+		return
+	} else if werr != nil {
+		s.fail(w, r, http.StatusBadGateway, "wake_failed", "could not wake the hibernated desktop for this volume", werr)
+		return
+	} else if found {
+		s.setPolicy(woken.ID, pol)
+		out := map[string]any{"id": woken.ID, "volume": name, "woken": true}
+		screenLinks(out, woken)
+		writeJSON(w, http.StatusCreated, out)
+		return
+	}
 	ctx := r.Context()
 	volumeImage, err := s.volumes.EnsureLocal(ctx, name)
 	if err != nil {

@@ -238,6 +238,52 @@ func (m *Manager) Hibernate(id string) error {
 	return nil
 }
 
+// findHibernatedForVolume returns the hibernated VM holding volume in
+// workspace, or nil when there is none. A found VM whose image differs
+// from the requested one is an error, not a miss: silently cold-booting a
+// second desktop onto the same volume would fight the checkpoint for the
+// disk, so the caller must surface the mismatch instead.
+func (m *Manager) findHibernatedForVolume(image, volume, workspace string) (*VM, error) {
+	m.mu.Lock()
+	var candidates []*VM
+	for _, vm := range m.vms {
+		candidates = append(candidates, vm)
+	}
+	m.mu.Unlock()
+	for _, vm := range candidates {
+		if vm.Volume != volume || vm.Info().State != StateHibernated {
+			continue
+		}
+		if workspace != "" && vm.Workspace != workspace {
+			continue
+		}
+		if image != "" && vm.image != "" && vm.image != image {
+			return nil, fmt.Errorf("hibernated desktop %s holds volume %q but was booted from image %q, not %q: wake or destroy it first", vm.ID, volume, vm.image, image)
+		}
+		return vm, nil
+	}
+	return nil, nil
+}
+
+// WakeForVolume wakes the hibernated desktop holding volume (in
+// workspace), if one exists. It is the fast path behind create-with-volume:
+// a hibernated desktop resumes from its checkpoint in about a second
+// instead of paying a cold boot, keeping the same desktop id, volume and
+// guest state. found reports whether a hibernated desktop existed at all;
+// err is a Wake failure when found is true, or an image mismatch when
+// found is false.
+func (m *Manager) WakeForVolume(image, volume, workspace string) (vm *VM, found bool, err error) {
+	target, err := m.findHibernatedForVolume(image, volume, workspace)
+	if target == nil {
+		return nil, false, err
+	}
+	woken, err := m.Wake(target.ID)
+	if err != nil {
+		return nil, true, err
+	}
+	return woken, true, nil
+}
+
 // Wake restores a hibernated VM from its hibernate checkpoint.
 func (m *Manager) Wake(id string) (*VM, error) {
 	vm, ok := m.Get(id)

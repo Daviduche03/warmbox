@@ -84,6 +84,23 @@ So item 4 splits by host: **impossible on Apple Silicon**, shipped on QEMU/KVM.
   A restart is a clean slate (running VMs are reaped, checkpoints cleared) —
   hibernated desktops do not survive it, same rule as running ones.
 
+### Wake-on-create and pool ballooning
+
+Creating a desktop with `--volume X` first looks for a hibernated desktop
+already holding `X` (same workspace): if one exists, create wakes it from
+its checkpoint and returns that same desktop id (`"woken": true` in the
+response) instead of preparing the volume and cold-booting a new one. An
+image mismatch is a 409, not a silent second boot onto the same disk. The
+flow is: `warmbox hibernate <id>` when done for the day, then
+`warmbox create --volume X` next time resumes in about a second with the
+session intact. (QEMU/KVM only, like checkpoints generally.)
+
+Separately, idle warm-pool VMs now surrender surplus RAM through the
+virtio balloon (keeping 512 MiB or a quarter of their allocation) and
+inflate back to full on lease, so a warm spare no longer costs its whole
+allocation on a small host. Backends without a balloon channel skip this
+silently.
+
 ## Bottom line
 
 Memory checkpointing is **shipped on QEMU/KVM and impossible on Apple

@@ -4,6 +4,7 @@ package desktop
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -101,7 +102,7 @@ func (p *Pool) replenish(ctx context.Context) {
 
 	for i := 0; i < need; i++ {
 		go func() {
-			vm, err := p.bootOne(ctx)
+			vm, err := p.bootOne(ctx, true)
 			p.mu.Lock()
 			p.pending--
 			if err == nil {
@@ -146,7 +147,7 @@ func nextBackoff(current time.Duration) time.Duration {
 	}
 }
 
-func (p *Pool) bootOne(ctx context.Context) (*VM, error) {
+func (p *Pool) bootOne(ctx context.Context, deflate bool) (*VM, error) {
 	// An iso image is never poolable: its install disk is single-writer
 	// and its "ready" is the hypervisor process, not a bootable desktop
 	// waiting for a lease. Refuse before touching the backend.
@@ -165,8 +166,89 @@ func (p *Pool) bootOne(ctx context.Context) (*VM, error) {
 		_ = p.mgr.Destroy(id)
 		return nil, err
 	}
+	if deflate {
+		p.deflate(vm)
+	}
 	fmt.Fprintf(p.log, "pool: warmed vm %s\n", id)
 	return vm, nil
+}
+
+// poolIdleKeepMiB is how much RAM an idle pool VM keeps in the guest; the
+// rest is surrendered to the host through the virtio balloon. A warm pool
+// VM otherwise holds its full allocation doing nothing — on a small host
+// that is the difference between pool=1 working and the kernel OOM-killing
+// spare VMs. The guest reclaims page cache first, so the saving is real
+// exactly when the VM is idle, which is the only time it sits in the pool.
+const poolIdleKeepMiB = 512
+
+// idleBalloonTarget is the balloon size (bytes the guest must surrender)
+// that leaves a memMiB guest with poolIdleKeepMiB or a quarter of its RAM,
+// whichever is larger. Small VMs keep everything.
+func idleBalloonTarget(memMiB uint) int64 {
+	keep := memMiB / 4
+	if keep < poolIdleKeepMiB {
+		keep = poolIdleKeepMiB
+	}
+	if keep >= memMiB {
+		return 0
+	}
+	return int64(memMiB-keep) << 20
+}
+
+// deflate surrenders an idle pool VM's surplus RAM to the host. Best
+// effort: backends without a balloon control channel (vfkit) just log.
+func (p *Pool) deflate(vm *VM) {
+	target := idleBalloonTarget(vm.launch.MemMiB)
+	if target == 0 || vm.inst == nil {
+		return
+	}
+	if err := SetBalloon(vm.inst, target); err != nil {
+		fmt.Fprintf(p.log, "pool: balloon deflate for vm %s unavailable: %v\n", vm.ID, err)
+		return
+	}
+	fmt.Fprintf(p.log, "pool: deflated idle vm %s (balloon %d MiB)\n", vm.ID, target>>20)
+}
+
+// inflate returns a leased pool VM's full RAM before handing it out, and
+// waits (bounded) for the guest balloon to actually empty, so a fresh
+// tenant does not start life under artificial memory pressure. On timeout
+// it proceeds anyway: the balloon deflates on its own as the guest needs
+// pages, and blocking a lease on it would be worse.
+func (p *Pool) inflate(vm *VM) {
+	if vm.inst == nil {
+		return
+	}
+	if err := SetBalloon(vm.inst, 0); err != nil {
+		fmt.Fprintf(p.log, "pool: balloon inflate for vm %s unavailable: %v\n", vm.ID, err)
+		return
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		actual, err := balloonActual(vm.inst)
+		if err != nil {
+			return
+		}
+		if actual == 0 {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	fmt.Fprintf(p.log, "pool: vm %s balloon still draining after 10s; leasing anyway\n", vm.ID)
+}
+
+// balloonActual queries the guest balloon's current size over QMP.
+func balloonActual(inst *Instance) (int64, error) {
+	raw, err := qmpCommand(inst, "query-balloon", nil)
+	if err != nil {
+		return 0, err
+	}
+	var st struct {
+		Actual int64 `json:"actual"`
+	}
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return 0, err
+	}
+	return st.Actual, nil
 }
 
 // Acquire returns a ready VM, booting one on demand if the pool is empty.
@@ -180,6 +262,7 @@ func (p *Pool) Acquire(ctx context.Context) (*VM, error) {
 			vm := p.idle[n-1]
 			p.idle = p.idle[:n-1]
 			p.mu.Unlock()
+			p.inflate(vm)
 			// A lease is marked by VM.Workspace, not by a state change: the
 			// desktop is ready and stays ready, so the dashboard does not have
 			// to show a healthy VM as "busy".
@@ -194,7 +277,7 @@ func (p *Pool) Acquire(ctx context.Context) (*VM, error) {
 			return nil, ctx.Err()
 		default:
 		}
-		vm, err := p.bootOne(ctx)
+		vm, err := p.bootOne(ctx, false)
 		if err == nil {
 			return vm, nil
 		}

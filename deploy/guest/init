@@ -320,14 +320,18 @@ else
             # count would otherwise compete with the guest's own workload
             # (builds) for the whole session; a static desktop encodes on
             # a single thread and bursts borrow cores only while moving.
+            # --enable-resize: the desktop follows the viewer window size
+            # instead of always encoding the full 1280x800 framebuffer —
+            # on a phone-sized viewport that is most of the encode cost
+            # and bandwidth spent on pixels nobody sees.
             if [ "$VNC_AUTH" = "1" ] && [ -n "$VNCPASS" ]; then
                 # shellcheck disable=SC2086
                 VOXL_PASSWORD="$VNCPASS" voxl --addr 0.0.0.0 --port 6901 $AUDIO \
-                    --adaptive-threads >/var/log/voxl.log 2>&1 &
+                    --adaptive-threads --enable-resize >/var/log/voxl.log 2>&1 &
             else
                 # shellcheck disable=SC2086
                 voxl --addr 0.0.0.0 --port 6901 --enable-basic-auth=false $AUDIO \
-                    --adaptive-threads >/var/log/voxl.log 2>&1 &
+                    --adaptive-threads --enable-resize >/var/log/voxl.log 2>&1 &
             fi
             i=0
             while [ $i -lt 50 ]; do

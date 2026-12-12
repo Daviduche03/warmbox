@@ -674,7 +674,7 @@ func TestPoolRefusesISODefault(t *testing.T) {
 	m.cfg.Image = "debian"
 	m.backend = &sleepBackend{}
 	p := NewPool(m, 1, 0, io.Discard)
-	if _, err := p.bootOne(context.Background()); err == nil ||
+	if _, err := p.bootOne(context.Background(), true); err == nil ||
 		!strings.Contains(err.Error(), "warm pool does not boot iso") {
 		t.Fatalf("bootOne on iso default err = %v, want pool refusal", err)
 	}

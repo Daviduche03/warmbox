@@ -11,6 +11,47 @@ import (
 	"time"
 )
 
+func TestFindHibernatedForVolume(t *testing.T) {
+	hibernated := &VM{ID: "aaa111", Volume: "ship", Workspace: "ws1", image: "dev"}
+	hibernated.setState(StateHibernated)
+	running := &VM{ID: "bbb222", Volume: "ship", Workspace: "ws1", image: "dev"}
+	running.setState(StateReady)
+	otherWS := &VM{ID: "ccc333", Volume: "ship", Workspace: "ws2", image: "dev"}
+	otherWS.setState(StateHibernated)
+
+	m := &Manager{log: io.Discard, vms: map[string]*VM{
+		hibernated.ID: hibernated,
+		running.ID:    running,
+		otherWS.ID:    otherWS,
+	}}
+
+	// Exact match wakes the hibernated desktop.
+	vm, err := m.findHibernatedForVolume("dev", "ship", "ws1")
+	if err != nil || vm == nil || vm.ID != hibernated.ID {
+		t.Fatalf("match: vm=%v err=%v, want %s", vm, err, hibernated.ID)
+	}
+	// Wrong workspace: not found, no error.
+	vm, err = m.findHibernatedForVolume("dev", "ship", "ws-none")
+	if err != nil || vm != nil {
+		t.Fatalf("wrong workspace: vm=%v err=%v, want nil,nil", vm, err)
+	}
+	// Wrong volume: not found.
+	vm, err = m.findHibernatedForVolume("dev", "other", "ws1")
+	if err != nil || vm != nil {
+		t.Fatalf("wrong volume: vm=%v err=%v, want nil,nil", vm, err)
+	}
+	// Image mismatch on a found volume is an error, not a miss.
+	vm, err = m.findHibernatedForVolume("xfce", "ship", "ws1")
+	if err == nil || vm != nil {
+		t.Fatalf("image mismatch: vm=%v err=%v, want nil,error", vm, err)
+	}
+	// Empty requested image (daemon default) matches whatever is parked.
+	vm, err = m.findHibernatedForVolume("", "ship", "ws1")
+	if err != nil || vm == nil || vm.ID != hibernated.ID {
+		t.Fatalf("default image: vm=%v err=%v, want %s", vm, err, hibernated.ID)
+	}
+}
+
 func TestValidateSnapshotName(t *testing.T) {
 	ok := []string{"a", "ck-20260101-120000", "before-upgrade", "a.b-c_d", strings.Repeat("x", 64)}
 	for _, n := range ok {
@@ -205,7 +246,7 @@ func TestLaunchIncomingArgs(t *testing.T) {
 		ID: "abc", CPUs: 2, MemMiB: 768,
 		Kernel: "vmlinux", Initrd: "initrd", Cmdline: "warmbox.id=abc",
 		Console: "", ControlDir: t.TempDir(),
-		Disks:   []Disk{{Path: "rootfs", ReadOnly: true}},
+		Disks:    []Disk{{Path: "rootfs", ReadOnly: true}},
 		Incoming: "exec:cat /snap/vm.mem",
 	})
 	if err != nil {
