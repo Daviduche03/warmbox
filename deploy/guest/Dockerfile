@@ -41,6 +41,9 @@ RUN apk add --no-cache \
         clang20 clang20-dev clang20-libclang llvm20-dev \
         x264-dev libyuv libyuv-dev opus-dev pulseaudio-dev libxcb-dev esbuild
 ENV LIBCLANG_PATH=/usr/lib/llvm20/lib
+# Strip the release binary: voxl is copied into the guest verbatim, and the
+# symbol table is dead weight there (measured in the tens of MB).
+ENV CARGO_PROFILE_RELEASE_STRIP=true
 # Alpine ships libyuv's headers (libyuv-dev) and its shared object (libyuv),
 # but no pkg-config file — and voxl's build script asks pkg-config for it, so
 # the build would stop at "The file libyuv.pc needs to be installed". This is
@@ -75,19 +78,17 @@ ARG DESKTOP=xfce
 ARG THEME=default
 
 # What every image needs: kernel modules, the shell tools the agent and its
-# users reach for, dbus, and the compressor the final step packs with. The
-# X tools are here too: the agent drives the desktop through xdotool (the
-# VNC servers drop keystrokes), needs a keymap to make that work, and grabs
-# screenshots with ImageMagick.
+# users reach for, and the compressor the final step packs with. dbus and the
+# X tools (xdotool screenshots/keymap plumbing) live in the DESKTOP!=none
+# branch below: a headless image never starts a session bus or drives a
+# screen, so carrying them there is pure dead weight.
 RUN set -eux; \
     apk add --no-cache \
         iproute2 socat bash procps coreutils \
         kmod linux-virt \
         darkhttpd \
-        dbus \
         curl zstd \
-        dropbear \
-        imagemagick setxkbmap xdotool xkbcomp xkeyboard-config xwd
+        dropbear
 
 # The screen: TigerVNC plus the X plumbing both session layers share, then the
 # session itself — XFCE (default) or LXQt-Ambiance, so squashfs/overlay/VNC
@@ -100,14 +101,42 @@ RUN set -eux; \
             apk add --no-cache \
                 tigervnc \
                 xsetroot xdpyinfo xprop xmessage \
-                dbus-x11 \
-                adwaita-icon-theme hicolor-icon-theme papirus-icon-theme \
+                dbus dbus-x11 \
+                imagemagick setxkbmap xdotool xkbcomp xkeyboard-config xwd \
+                adwaita-icon-theme hicolor-icon-theme \
                 shared-mime-info gdk-pixbuf \
                 font-misc-misc font-dejavu; \
             if [ "${DESKTOP}" = "xfce" ]; then \
-                apk add --no-cache xfce4 xfce4-terminal; \
+                # Explicit component list, deliberately NOT the xfce4 meta
+                # package: the meta hard-depends on tumbler, whose thumbnailer
+                # chain (libgepub -> webkit2gtk -> gstreamer/ffmpeg/...) is
+                # ~160 packages of dead weight for a VM desktop. Verified with
+                # `apk add --simulate`: this list resolves to exactly the meta
+                # world minus the tumbler subtree. No component depends on
+                # tumbler itself (thumbnails degrade gracefully without it).
+                apk add --no-cache \
+                    exo garcon libxfce4ui libxfce4util libxfce4windowing \
+                    thunar thunar-volman xfce4-appfinder xfce4-panel \
+                    xfce4-power-manager xfce4-session xfce4-settings \
+                    xfconf xfdesktop xfwm4 xfce4-terminal; \
+                # THEME=win11 pins IconThemeName=Adwaita (xsettings), so it
+                # needs no Papirus at all. Any other xfce theme has no
+                # xsettings icon override, so keep Papirus but only the
+                # sizes a panel/desktop actually requests (48x48 + symbolic).
+                if [ "${THEME}" != "win11" ]; then \
+                    apk add --no-cache papirus-icon-theme; \
+                    for icondir in /usr/share/icons/Papirus /usr/share/icons/Papirus-Dark; do \
+                        [ -d "$icondir" ] || continue; \
+                        for sizedir in "$icondir"/*/; do \
+                            case "$sizedir" in */48x48/|*/symbolic/) ;; *) rm -rf "$sizedir" ;; esac; \
+                        done; \
+                    done; \
+                    gtk-update-icon-cache -qtf /usr/share/icons/Papirus 2>/dev/null || true; \
+                    gtk-update-icon-cache -qtf /usr/share/icons/Papirus-Dark 2>/dev/null || true; \
+                fi; \
             else \
-                apk add --no-cache lxqt-desktop qterminal \
+                apk add --no-cache papirus-icon-theme \
+                    lxqt-desktop qterminal \
                     kvantum lxqt-themes obconf-qt; \
             fi ;; \
         *) echo "unknown DESKTOP=${DESKTOP}" >&2; exit 1 ;; \
@@ -144,9 +173,10 @@ RUN set -eux; \
         pnpm --version; \
         node --version; \
         curl -fsSL https://opencode.ai/v2/install | bash -s -- --version 2.0.32; \
-        cp /root/.opencode/bin/opencode /usr/local/bin/opencode; \
+        mv /root/.opencode/bin/opencode /usr/local/bin/opencode; \
         opencode --version; \
         tailscaled --version; \
+        rm -rf /root/.npm /root/.opencode; \
         mkdir -p /etc/warmbox && echo "toolchain" > /etc/warmbox/toolchain; \
     fi
 
@@ -269,7 +299,65 @@ RUN set -eux; \
     rm -f \
         /etc/xdg/autostart/xfce4-power-manager.desktop \
         /etc/xdg/autostart/gnome-keyring-pkcs11.desktop \
-        /etc/xdg/autostart/gnome-keyring-secrets.desktop
+        /etc/xdg/autostart/gnome-keyring-secrets.desktop \
+        /usr/bin/vncserver; \
+    # Mesa: Xvnc renders in software and Chromium runs --disable-gpu, so the
+    # only GL drivers that ever load here are the swrast frontends (backed by
+    # the shared libgallium, which stays). Every other *_dri.so — radeonsi,
+    # nouveau, virtio_gpu, ... — is hardware GL for GPUs this VM does not have.
+    if [ -d /usr/lib/dri ]; then \
+        for f in /usr/lib/dri/*_dri.so; do \
+            case "$f" in */swrast_dri.so|*/kms_swrast_dri.so) ;; *) rm -f "$f" ;; esac; \
+        done; \
+    fi
+
+# Kernel modules: prune /lib/modules to the closure of what boot and the
+# guest actually load. linux-virt ships ~900 modules; this VM needs the
+# virtio/storage/fs/input set below plus everything they depend on, resolved
+# by walking modules.dep (the same edges modprobe would follow — doing it
+# from the file, not `modprobe --show-depends`, because modprobe resolves
+# against the BUILD host's kernel release, not this tree's). Conservative by
+# construction: the closure over-approximates, built-in modules with no .ko
+# (e.g. virtio_pci) are no-ops, every seeded file is asserted present after
+# pruning, and depmod regenerates the index against the pruned tree — a
+# mistake fails the build here instead of shipping a VM with no NIC.
+# Keep this list in sync with the modprobe calls in /init and overlay-init.
+RUN set -eu; \
+    KEEP="overlay squashfs ext4 jbd2 mbcache crc16 virtio_blk virtio_net virtio-rng virtio-gpu drm virtio_input evdev tun fuse virtiofs virtio_pci"; \
+    for kdir in /lib/modules/*/; do \
+        krel=$(basename "$kdir"); \
+        moddir="/lib/modules/$krel"; \
+        depmod "$krel"; \
+        seeds=$(mktemp); keeping=$(mktemp); newdeps=$(mktemp); union=$(mktemp); allf=$(mktemp); \
+        for m in $KEEP; do \
+            f=$(find "$moddir" \( -name "$m.ko" -o -name "$m.ko.gz" -o -name "$m.ko.xz" \) | head -1); \
+            [ -n "$f" ] || continue; \
+            printf '%s\n' "$f" | sed "s#^$moddir/##" >> "$seeds"; \
+        done; \
+        [ -s "$seeds" ] || { echo "ERROR: no keep-list modules found under $moddir" >&2; exit 1; }; \
+        sort -u "$seeds" > "$keeping"; \
+        iter=0; \
+        while [ $iter -lt 32 ]; do \
+            iter=$((iter+1)); \
+            : > "$newdeps"; \
+            while IFS= read -r K; do \
+                grep "^$K:" "$moddir/modules.dep" 2>/dev/null | head -1 | sed 's/^[^:]*: *//' | tr ' ' '\n'; \
+            done < "$keeping" | grep -v '^$' | sort -u > "$newdeps" || true; \
+            sort -u "$keeping" "$newdeps" > "$union"; \
+            cmp -s "$keeping" "$union" && break; \
+            mv "$union" "$keeping"; \
+        done; \
+        find "$moddir/kernel" -type f \( -name '*.ko' -o -name '*.ko.gz' -o -name '*.ko.xz' \) > "$allf"; \
+        while IFS= read -r F; do \
+            rel=$(printf '%s\n' "$F" | sed "s#^$moddir/##"); \
+            grep -qxF "$rel" "$keeping" || rm -f "$F"; \
+        done < "$allf"; \
+        depmod "$krel"; \
+        while IFS= read -r S; do \
+            [ -f "$moddir/$S" ] || { echo "ERROR: pruned keep-list module $S" >&2; exit 1; }; \
+        done < "$seeds"; \
+        echo "modules pruned ($krel): $(find "$moddir/kernel" -name '*.ko*' | wc -l) kept"; \
+    done
 
 # Pack the entire rootfs as a zstd-compressed cpio initramfs.
 RUN set -eux; \

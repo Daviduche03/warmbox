@@ -50,12 +50,37 @@ type run struct {
 	out       []byte // stdout+stderr, interleaved
 	truncated bool
 	done      bool
-	exit      int
-	signal    string
-	timedOut  bool
-	started   time.Time
-	duration  time.Duration
-	maxOut    int64
+	// notifyCh is closed (and replaced) under mu whenever new output lands or
+	// the run finishes, waking every stream waiter at once. Stream handlers
+	// capture it before snapshotting so no wakeup can be lost between the
+	// snapshot and the wait.
+	notifyCh chan struct{}
+	exit     int
+	signal   string
+	timedOut bool
+	started  time.Time
+	duration time.Duration
+	maxOut   int64
+}
+
+// signalLocked wakes every current stream waiter. Caller holds mu.
+func (r *run) signalLocked() {
+	if r.notifyCh == nil {
+		r.notifyCh = make(chan struct{})
+	}
+	close(r.notifyCh)
+	r.notifyCh = make(chan struct{})
+}
+
+// waitCh returns the channel the next signalLocked closes. Callers capture it
+// before reading a snapshot, so a write racing the snapshot still wakes them.
+func (r *run) waitCh() chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.notifyCh == nil {
+		r.notifyCh = make(chan struct{})
+	}
+	return r.notifyCh
 }
 
 // Write implements io.Writer so the command's output lands in the run buffer.
@@ -71,7 +96,10 @@ func (r *run) Write(p []byte) (int, error) {
 		p = p[:room]
 		r.truncated = true
 	}
-	r.out = append(r.out, p...)
+	if len(p) > 0 {
+		r.out = append(r.out, p...)
+		r.signalLocked()
+	}
 	return len(p), nil
 }
 
@@ -145,6 +173,7 @@ func (r *run) finish(err error, timedOut bool) {
 	} else if err != nil {
 		r.exit = -1
 	}
+	r.signalLocked()
 	// Releasing the master ends the output pump (reads answer EIO once every
 	// slave fd is gone) and SIGHUPs nothing — the child is already reaped.
 	if r.master != nil {
@@ -454,6 +483,10 @@ func handleRunStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for {
+		// Capture the wakeup channel before snapshotting: a write between
+		// the snapshot and the select closes this exact channel, so the
+		// wait below cannot sleep through output that has already landed.
+		waitCh := rn.waitCh()
 		data, next, done := rn.snapshot(from)
 		if len(data) > 0 {
 			if !emit(map[string]any{"out": string(data)}) {
@@ -468,6 +501,7 @@ func handleRunStream(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-waitCh:
 		case <-keepalive.C:
 			// A comment event: valid SSE, ignored by every parser (and by
 			// browsers' EventSource), but it puts bytes on a wire that would
@@ -478,7 +512,6 @@ func handleRunStream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			flusher.Flush()
-		case <-time.After(100 * time.Millisecond):
 		}
 	}
 }

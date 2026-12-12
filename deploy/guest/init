@@ -29,9 +29,9 @@ mount -t sysfs sys /sys 2>/dev/null
 mount -t devtmpfs dev /dev 2>/dev/null
 mkdir -p /dev/pts /dev/shm
 mount -t devpts devpts /dev/pts 2>/dev/null
-mount -t tmpfs tmpfs /dev/shm 2>/dev/null
-mount -t tmpfs tmpfs /tmp 2>/dev/null
-mount -t tmpfs tmpfs /run 2>/dev/null
+mount -t tmpfs -o size=256M tmpfs /dev/shm 2>/dev/null
+mount -t tmpfs -o size=512M tmpfs /tmp 2>/dev/null
+mount -t tmpfs -o size=64M tmpfs /run 2>/dev/null
 ln -sf /run /var/run 2>/dev/null
 # XDG_RUNTIME_DIR lives under the freshly mounted tmpfs.
 mkdir -p /run/user/0
@@ -90,12 +90,17 @@ while [ $i -lt 50 ]; do
     sleep 0.1
     i=$((i+1))
 done
+DHCP_PID=""
 if [ -n "$IFACE" ]; then
     ip link set "$IFACE" up 2>/dev/null
-    udhcpc -i "$IFACE" -b -q -t 10 -T 2 >/var/log/dhcp.log 2>&1
-    IP=$(ip -4 addr show "$IFACE" 2>/dev/null | grep -o 'inet [0-9.]*' | awk '{print $2}')
+    # DHCP runs in the background while the agent and ssh start below; it is
+    # joined (and the address captured) once they are up. udhcpc with these
+    # flags otherwise blocks this script until the lease lands (or the full
+    # retry budget expires), delaying every service behind it.
+    udhcpc -i "$IFACE" -b -q -t 10 -T 2 >/var/log/dhcp.log 2>&1 &
+    DHCP_PID=$!
+    log "dhcp started in background (pid $DHCP_PID)"
 fi
-log "id=${VM_ID:-?} iface=${IFACE:-none} ip=${IP:-none}"
 
 # When the root lives on a persistent volume, flush it periodically so a
 # host-side commit after an unclean stop loses at most a couple of seconds.
@@ -132,6 +137,22 @@ mkdir -p /etc/dropbear
 dropbear -R -s -p 22 >/var/log/dropbear.log 2>&1 &
 log "dropbear started (key-only, port 22)"
 
+# Join DHCP now that the agent and ssh are up, and capture the address the
+# readiness callback reports. Bounded poll: if udhcpc is still negotiating
+# when its foreground parent exits, give the lease a few seconds to land —
+# the same race the old sequential capture had, just capped.
+if [ -n "$DHCP_PID" ]; then
+    wait "$DHCP_PID" 2>/dev/null
+    i=0
+    while [ $i -lt 50 ] && [ -z "${IP:-}" ]; do
+        IP=$(ip -4 addr show "$IFACE" 2>/dev/null | grep -o 'inet [0-9.]*' | awk '{print $2}')
+        [ -n "$IP" ] && break
+        sleep 0.1
+        i=$((i+1))
+    done
+fi
+log "id=${VM_ID:-?} iface=${IFACE:-none} ip=${IP:-none}"
+
 # --- phone access: tailscale + opencode web (toolchain images only) ---
 # Lets a toolchain desktop be reached from a phone with no laptop in the loop:
 # tailscaled joins the tailnet, and opencode serve exposes the editor UI on
@@ -147,8 +168,18 @@ if [ -f /etc/warmbox/toolchain ]; then
     export HOME=/root
     modprobe tun 2>/dev/null
     mkdir -p /var/lib/tailscale /var/run/tailscale
-    tailscaled --state=/var/lib/tailscale/tailscaled.state --socket=/var/run/tailscale/tailscaled.sock >/var/log/tailscaled.log 2>&1 &
-    log "tailscaled started"
+    # Only run the daemon once this volume has enrolled (state file present):
+    # on an unenrolled volume it would just idle — tens of MB of RAM — waiting
+    # for a login nobody is going to finish this boot. A shipped/enrolled
+    # volume carries the state file, so its behaviour is unchanged; a fresh
+    # volume enrolls by starting tailscaled once by hand (then `tailscale up`
+    # and approving on the phone) and it runs from the next boot on.
+    if [ -f /var/lib/tailscale/tailscaled.state ]; then
+        tailscaled --state=/var/lib/tailscale/tailscaled.state --socket=/var/run/tailscale/tailscaled.sock >/var/log/tailscaled.log 2>&1 &
+        log "tailscaled started"
+    else
+        log "tailscaled skipped: not enrolled on this volume"
+    fi
     if command -v opencode >/dev/null 2>&1; then
         # Stable password for the phone bookmark: generated once into the
         # volume, reused on every boot, never baked into the image. Changing
@@ -180,14 +211,6 @@ if [ -n "$SHARE_TAG" ]; then
     fi
 fi
 
-# --- D-Bus: machine id + system bus ---
-# Without /etc/machine-id and /run/dbus the system bus refuses to start.
-mkdir -p /run/dbus
-[ -s /etc/machine-id ] || dbus-uuidgen > /etc/machine-id 2>/dev/null
-dbus-daemon --system --fork 2>/var/log/dbus-system.log \
-    && log "dbus system bus up" \
-    || log "WARN: dbus system bus failed: $(cat /var/log/dbus-system.log 2>/dev/null | tr '\n' '|')"
-
 # --- display stack: X server + VNC + desktop session ---
 # Skipped wholesale on a headless image. The guest is told by a marker file the
 # image carries (written at build time), so an image booted by an older daemon
@@ -195,6 +218,16 @@ dbus-daemon --system --fork 2>/var/log/dbus-system.log \
 if [ -f /etc/warmbox/headless ]; then
     log "headless image: no X server, no desktop session"
 else
+    # --- D-Bus: machine id + system bus (desktop images only) ---
+    # Without /etc/machine-id and /run/dbus the system bus refuses to start.
+    # Headless images never start a session, so they neither run it nor ship
+    # the dbus package.
+    mkdir -p /run/dbus
+    [ -s /etc/machine-id ] || dbus-uuidgen > /etc/machine-id 2>/dev/null
+    dbus-daemon --system --fork 2>/var/log/dbus-system.log \
+        && log "dbus system bus up" \
+        || log "WARN: dbus system bus failed: $(cat /var/log/dbus-system.log 2>/dev/null | tr '\n' '|')"
+
     # --- X server + VNC (TigerVNC Xvnc) ---
     # With no security type, anything that can reach this port owns the desktop,
     # and the port is reachable from the host. When the host asks (`vncauth` on
@@ -233,6 +266,11 @@ else
         i=$((i+1))
     done
 
+    # Keymap + voxl startup overlap the desktop-session startup below; both
+    # are joined before the readiness callback, so "ready" still means the
+    # screen (and its streamer, when present) is actually usable.
+    XKB_PID=""
+    VOXL_PID=""
     if kill -0 "$XPID" 2>/dev/null; then
         log "Xvnc running (pid $XPID)"
         xsetroot -solid '#204060' 2>/dev/null
@@ -241,11 +279,67 @@ else
         # has no way to turn a key into a character, which is why the guest
         # agent injects input with xdotool rather than trusting the VNC
         # server to do it. Best-effort: a boot without a keymap is still a
-        # boot, and the keymap is what xdotool needs to be sure of.
+        # boot, and the keymap is what xdotool needs to be sure of. Runs in
+        # the background, concurrently with the session startup, and is
+        # joined (below) before ready is reported.
         if command -v setxkbmap >/dev/null 2>&1; then
-            HOME=/root DISPLAY=:0 timeout 10 setxkbmap us >/dev/null 2>&1 || \
-                log "WARN: setxkbmap us failed (no keymap installed)"
+            ( HOME=/root DISPLAY=:0 timeout 10 setxkbmap us >/dev/null 2>&1 || \
+                log "WARN: setxkbmap us failed (no keymap installed)" ) &
+            XKB_PID=$!
         fi
+
+        # --- voxl: the default console streamer ---
+        # H.264 over a WebSocket, decoded by the browser's WebCodecs, instead of
+        # RFB. Xvnc stays up underneath: it is both the X server voxl reads and the
+        # fallback console, so an image built before voxl — or a browser without
+        # WebCodecs — still gets a desktop. Best-effort: a streamer that fails to
+        # start must never stop the VM reporting ready.
+        #
+        # The password rides in the environment, not on a command line: this is a
+        # guest-local /proc, so unlike the kernel cmdline the host cannot read it.
+        # It is the same per-VM secret noVNC is given, so neither console widens
+        # what a sibling VM on the NAT could already reach.
+        #
+        # Launched here — as soon as X is up, before the session — so its
+        # startup overlaps the (much slower) session bring-up. The subshell
+        # does the launch and its port poll; the main script joins it before
+        # the readiness callback.
+        (
+        if command -v voxl >/dev/null 2>&1; then
+            # Audio only when the image has a sound stack to stream: voxl plays the
+            # output monitor, and pointing it at a server that is not there only
+            # delays the first frame. Our images ship no audio yet, so this is off
+            # by default and switches on by itself for an image that adds one.
+            AUDIO="--audio-enabled=false"
+            if [ -S /run/pulse/native ] || [ -S /var/run/pulse/native ] || \
+               [ -S "$XDG_RUNTIME_DIR/pulse/native" ]; then
+                AUDIO="--audio-enabled=true"
+            fi
+            if [ "$VNC_AUTH" = "1" ] && [ -n "$VNCPASS" ]; then
+                # shellcheck disable=SC2086
+                VOXL_PASSWORD="$VNCPASS" voxl --addr 0.0.0.0 --port 6901 $AUDIO \
+                    >/var/log/voxl.log 2>&1 &
+            else
+                # shellcheck disable=SC2086
+                voxl --addr 0.0.0.0 --port 6901 --enable-basic-auth=false $AUDIO \
+                    >/var/log/voxl.log 2>&1 &
+            fi
+            i=0
+            while [ $i -lt 50 ]; do
+                ss -ltn 2>/dev/null | grep -q ':6901' && break
+                sleep 0.1
+                i=$((i+1))
+            done
+            if ss -ltn 2>/dev/null | grep -q ':6901'; then
+                log "voxl streaming on :6901 (H.264 over WebCodecs)"
+            else
+                log "WARN: voxl did not start: $(tail -3 /var/log/voxl.log 2>/dev/null | tr '\n' '|')"
+            fi
+        else
+            log "voxl not in this image: noVNC is the console"
+        fi
+        ) &
+        VOXL_PID=$!
     else
         log "WARN: Xvnc not running"
     fi
@@ -271,23 +365,16 @@ else
         log "xfce4-session pid $SESSION_PID"
     fi
 
-    # Wait for the window manager to own the screen, then for the panel to appear.
+    # One readiness loop for both conditions: the window manager owns the
+    # screen (xprop succeeds) and the session bus address was recorded.
+    # Every further component joins that bus, so both must be in hand before
+    # exporting it. (Previously two sequential 10s polls; the cap and the
+    # proceed-anyway behaviour on timeout are unchanged.)
     i=0
     while [ $i -lt 100 ]; do
-        xprop -root _NET_SUPPORTING_WM_CHECK >/dev/null 2>&1 && break
-        sleep 0.1
-        i=$((i+1))
-    done
-
-    # Compositing costs CPU we want for streaming; turn it off (xfce only).
-    if [ "${DESKTOP_SESSION:-xfce}" = "xfce" ]; then
-    xfconf-query -c xfwm4 -p /general/use_compositing -s false 2>/dev/null || true
-    fi
-
-    # Give xfce4-session time to bring up the WM, then join every further
-    # component to its session bus.
-    i=0
-    while [ $i -lt 100 ] && [ ! -s /run/session-bus ]; do
+        if xprop -root _NET_SUPPORTING_WM_CHECK >/dev/null 2>&1 && [ -s /run/session-bus ]; then
+            break
+        fi
         sleep 0.1
         i=$((i+1))
     done
@@ -298,10 +385,17 @@ else
         log "WARN: no session bus recorded"
     fi
 
-    # Panel + desktop + terminal (xfce only; lxqt session owns its own).
+    # Compositing costs CPU we want for streaming; turn it off (xfce only).
+    # After the export above so xfconf-query reaches xfconfd on this bus.
+    if [ "${DESKTOP_SESSION:-xfce}" = "xfce" ]; then
+    xfconf-query -c xfwm4 -p /general/use_compositing -s false 2>/dev/null || true
+    fi
+
+    # Panel + desktop (xfce only; lxqt session owns its own). No terminal at
+    # boot: it launches from the menu when wanted, not on every boot.
     # Explicitly on the session bus (the session manager does not spawn them).
     if [ "${DESKTOP_SESSION:-xfce}" = "xfce" ]; then
-    for app in "xfce4-panel:/var/log/xfce4-panel.log" "xfdesktop:/var/log/xfdesktop.log" "xfce4-terminal:/var/log/xfce4-terminal.log"; do
+    for app in "xfce4-panel:/var/log/xfce4-panel.log" "xfdesktop:/var/log/xfdesktop.log"; do
         bin="${app%%:*}"
         lg="${app##*:}"
         if ! ps -o comm= 2>/dev/null | grep -qw "$bin"; then
@@ -309,61 +403,28 @@ else
             ($bin >"$lg" 2>&1 &)
         fi
     done
-    sleep 2
-    # Re-apply wallpaper explicitly (covers the case where the autostart script
-    # ran before xfdesktop registered its xfconf backdrop paths).
+    # Wait (bounded, ~2s worst case) for xfconfd to answer with backdrop
+    # paths instead of a fixed sleep, then re-apply the wallpaper (covers
+    # the case where the autostart script ran before xfdesktop registered
+    # its xfconf backdrop paths).
+    i=0
+    while [ $i -lt 20 ]; do
+        [ -n "$(xfconf-query -c xfce4-desktop -l 2>/dev/null)" ] && break
+        sleep 0.1
+        i=$((i+1))
+    done
     if [ -f /usr/share/backgrounds/warmbox-win11.png ]; then
         /usr/local/bin/warmbox-wallpaper.sh 2>/dev/null || true
     fi
     fi
 
-    log "xfce procs: $(ps -o comm= 2>/dev/null | grep -E 'xfwm4|xfce4-panel|xfdesktop|xfsettingsd|xfconfd|xfce4-terminal' | tr '\n' ' ')"
+    log "xfce procs: $(ps -o comm= 2>/dev/null | grep -E 'xfwm4|xfce4-panel|xfdesktop|xfsettingsd|xfconfd' | tr '\n' ' ')"
     log "session log: $(tail -4 /var/log/xfce-session.log 2>&1 | tr '\n' '|')"
 
-    # --- voxl: the default console streamer ---
-    # H.264 over a WebSocket, decoded by the browser's WebCodecs, instead of
-    # RFB. Xvnc stays up underneath: it is both the X server voxl reads and the
-    # fallback console, so an image built before voxl — or a browser without
-    # WebCodecs — still gets a desktop. Best-effort: a streamer that fails to
-    # start must never stop the VM reporting ready.
-    #
-    # The password rides in the environment, not on a command line: this is a
-    # guest-local /proc, so unlike the kernel cmdline the host cannot read it.
-    # It is the same per-VM secret noVNC is given, so neither console widens
-    # what a sibling VM on the NAT could already reach.
-    if command -v voxl >/dev/null 2>&1; then
-        # Audio only when the image has a sound stack to stream: voxl plays the
-        # output monitor, and pointing it at a server that is not there only
-        # delays the first frame. Our images ship no audio yet, so this is off
-        # by default and switches on by itself for an image that adds one.
-        AUDIO="--audio-enabled=false"
-        if [ -S /run/pulse/native ] || [ -S /var/run/pulse/native ] || \
-           [ -S "$XDG_RUNTIME_DIR/pulse/native" ]; then
-            AUDIO="--audio-enabled=true"
-        fi
-        if [ "$VNC_AUTH" = "1" ] && [ -n "$VNCPASS" ]; then
-            # shellcheck disable=SC2086
-            VOXL_PASSWORD="$VNCPASS" voxl --addr 0.0.0.0 --port 6901 $AUDIO \
-                >/var/log/voxl.log 2>&1 &
-        else
-            # shellcheck disable=SC2086
-            voxl --addr 0.0.0.0 --port 6901 --enable-basic-auth=false $AUDIO \
-                >/var/log/voxl.log 2>&1 &
-        fi
-        i=0
-        while [ $i -lt 50 ]; do
-            ss -ltn 2>/dev/null | grep -q ':6901' && break
-            sleep 0.1
-            i=$((i+1))
-        done
-        if ss -ltn 2>/dev/null | grep -q ':6901'; then
-            log "voxl streaming on :6901 (H.264 over WebCodecs)"
-        else
-            log "WARN: voxl did not start: $(tail -3 /var/log/voxl.log 2>/dev/null | tr '\n' '|')"
-        fi
-    else
-        log "voxl not in this image: noVNC is the console"
-    fi
+    # Join the overlapped keymap and voxl jobs: the readiness callback below
+    # must not fire while either is still coming up.
+    [ -n "$XKB_PID" ] && wait "$XKB_PID" 2>/dev/null
+    [ -n "$VOXL_PID" ] && wait "$VOXL_PID" 2>/dev/null
 fi
 
 # --- readiness callback ---
@@ -405,8 +466,9 @@ if ss -ltn 2>/dev/null | grep -q ":$READY_PORT"; then
         # this VM has brought the vmnet interface up, so a guest that boots
         # fast can out-run it. One lost callback is not retried anywhere: the
         # daemon waits out its ~90s boot timeout and destroys a perfectly good
-        # VM, turning a 6s boot into a 97s one. Keep asking for a minute — the
-        # listener appears within seconds of the first VM starting.
+        # VM, turning a 6s boot into a 97s one. Keep asking — 30 tries at a
+        # short cadence; the listener appears within seconds of the first VM
+        # starting, and the host side keeps its own retry patience.
         tries=0
         while :; do
             if env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
@@ -420,7 +482,7 @@ if ss -ltn 2>/dev/null | grep -q ":$READY_PORT"; then
                 log "WARN: readiness callback failed after $tries attempts"
                 break
             fi
-            sleep 2
+            sleep 0.25
         done
     fi
 else

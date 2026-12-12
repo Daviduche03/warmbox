@@ -12,10 +12,12 @@
 #
 # Produces, in $WARMBOX_HOME (default ~/.warmbox):
 #   vmlinux             uncompressed arm64 kernel        (vfkit needs a raw Image)
-#   initramfs.zst       zstd cpio initramfs = whole rootfs (all-RAM boot)
-#   initramfs-virt      Alpine boot initramfs             (ext4 disk boot)
 #   rootfs.squashfs     read-only rootfs base             (overlay boot)
 #   initramfs-overlay   boot initramfs that layers a tmpfs overlay on the base
+#
+# The legacy all-RAM initramfs.zst and Alpine initramfs-virt are built inside
+# the docker image but no longer extracted or shipped: the daemon boots only
+# the overlay pair above, and packs carry nothing else.
 #
 # Overlay boot is the recommended path: a single read-only squashfs base is
 # shared by every VM and writes go to a tmpfs overlay in RAM, so there is no
@@ -106,8 +108,10 @@ echo "==> extracting kernel + initramfs"
 cid=$(docker create --platform "$PLATFORM" "$IMAGE")
 trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT INT TERM
 
-docker cp "$cid:/initramfs.zst" "$OUTDIR/initramfs.zst"
-docker cp "$cid:/boot/initramfs-virt" "$OUTDIR/initramfs-virt"
+# initramfs.zst / initramfs-virt are no longer extracted to OUTDIR: the
+# daemon boots only initramfs-overlay + rootfs.squashfs, and image packs no
+# longer carry them. The overlay initrd is built below from the exported
+# tree's stashed /boot/initramfs-virt.
 
 tmpvmlinuz=$(mktemp /tmp/vmlinuz-XXXXXX)
 docker cp "$cid:/boot/vmlinuz-virt" "$tmpvmlinuz"
@@ -146,10 +150,24 @@ docker run --rm \
         tar -C /rootfs -xf /rootfs.tar
         # The all-RAM initramfs is redundant in the read-only base.
         rm -f /rootfs/initramfs.zst
+        # The boot artifacts (kernel, stock boot initramfs, maps/config) are
+        # extracted from the image itself above — the squashfs base does not
+        # need a second copy of them. Stash initramfs-virt outside the tree
+        # first: the overlay initrd below is built from it.
+        cp /rootfs/boot/initramfs-virt /tmp/initramfs-virt.stash
+        rm -rf /rootfs/boot/dtbs-virt /rootfs/boot/System.map* \
+               /rootfs/boot/config-* /rootfs/boot/vmlinuz-virt \
+               /rootfs/boot/initramfs-virt
 
         # --- read-only squashfs base ---
+        # zstd level 19 (all processors is the mksquashfs default on pthread
+        # builds; an explicit "-processors 0" is rejected by some versions):
+        # build time is acceptable here and the on-disk format (what the
+        # kernel decompresses at boot) is identical — only encoder settings
+        # differ.
         mksquashfs /rootfs "$D/rootfs.squashfs" \
-            -comp zstd -noappend -all-root -no-progress -quiet
+            -comp zstd -Xcompression-level 19 \
+            -noappend -all-root -no-progress -quiet
 
         # --- base volume image (cloned for each new persistent volume) ---
         if [ ! -f /host/volume-base.img ]; then
@@ -166,7 +184,7 @@ docker run --rm \
         # --- overlay boot initramfs ---
         krel=$(ls /rootfs/lib/modules | head -1)
         rm -rf /initrd && mkdir -p /initrd && cd /initrd
-        zcat /rootfs/boot/initramfs-virt | cpio -idm --quiet
+        zcat /tmp/initramfs-virt.stash | cpio -idm --quiet
 
         # Add the modules the base boot needs that the stock initramfs lacks.
         # Missing ones are built into the kernel, so skip rather than fail.
@@ -228,8 +246,7 @@ elif [ -f "$OUTDIR/meta.json" ] && grep -q '"headless"[[:space:]]*:[[:space:]]*t
   echo "==> removed stale $OUTDIR/meta.json (this build is not headless)"
 fi
 
-ls -lh "$OUTDIR/vmlinux" "$OUTDIR/initramfs.zst" \
-    "$OUTDIR/initramfs-virt" "$OUTDIR/rootfs.squashfs" \
+ls -lh "$OUTDIR/vmlinux" "$OUTDIR/rootfs.squashfs" \
     "$OUTDIR/initramfs-overlay" "$WARMBOX_HOME/volume-base.img" 2>/dev/null || true
 if [ -n "$VARIANT" ]; then
   if [ "$HEADLESS" = "1" ]; then

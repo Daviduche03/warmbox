@@ -24,6 +24,18 @@ for m in virtio_pci virtio_blk squashfs overlay ext4; do
     modprobe "$m" 2>/dev/null
 done
 
+# The host says whether a persistent volume is attached (warmbox.volume=1 on
+# the cmdline; /proc is mounted above). Ephemeral boots have no /dev/vdb and
+# would otherwise burn the full poll below (3s) on every boot. An exact-token
+# match only: a token that merely mentions the flag must not count. With no
+# flag we still honour a /dev/vdb that is already there (checked below).
+HAVE_VOLUME=""
+for kv in $(cat /proc/cmdline 2>/dev/null); do
+    case "$kv" in
+        warmbox.volume=1) HAVE_VOLUME=1 ;;
+    esac
+done
+
 i=0
 while [ ! -b /dev/vda ] && [ $i -lt 50 ]; do
     sleep 0.1
@@ -42,11 +54,13 @@ fi
 
 # --- writable layer: persistent volume if attached, else tmpfs ---
 UPPER=/overlay
-i=0
-while [ ! -b /dev/vdb ] && [ $i -lt 30 ]; do
-    sleep 0.1
-    i=$((i+1))
-done
+if [ "$HAVE_VOLUME" = "1" ]; then
+    i=0
+    while [ ! -b /dev/vdb ] && [ $i -lt 30 ]; do
+        sleep 0.1
+        i=$((i+1))
+    done
+fi
 if [ -b /dev/vdb ]; then
     mkdir -p /mnt/vol
     # A volume may be dirty after an unclean stop, and may be larger than its
@@ -80,7 +94,10 @@ if [ -b /dev/vdb ]; then
 fi
 if [ "$UPPER" = /overlay ]; then
     mkdir -p /overlay
-    mount -t tmpfs -o mode=0755 tmpfs /overlay 2>/dev/null
+    # tmpfs defaults to a 50%-of-RAM cap; 90% lets an ephemeral boot actually
+    # use the machine for files installed this session. The cap is a limit,
+    # not a reservation — memory is only consumed as the upper grows.
+    mount -t tmpfs -o mode=0755,size=90% tmpfs /overlay 2>/dev/null
     log "writable layer: tmpfs"
 fi
 
