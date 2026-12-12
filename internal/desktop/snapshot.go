@@ -136,6 +136,9 @@ func (m *Manager) Checkpoint(id, name string) (SnapshotInfo, error) {
 	if !ok {
 		return SnapshotInfo{}, fmt.Errorf("unknown vm %s", id)
 	}
+	if vm.isRaw() {
+		return SnapshotInfo{}, fmt.Errorf("checkpoint is not supported for raw (iso) vm %s: its install disk is live state, not a restorable checkpoint", id)
+	}
 	switch st := vm.Info().State; st {
 	case StateReady, StateBusy, StatePaused:
 		// Live memory to snapshot (paused is ideal: nothing moves under it).
@@ -212,6 +215,9 @@ func (m *Manager) Hibernate(id string) error {
 	if !ok {
 		return fmt.Errorf("unknown vm %s", id)
 	}
+	if vm.isRaw() {
+		return fmt.Errorf("hibernate is not supported for raw (iso) vm %s", id)
+	}
 	switch st := vm.Info().State; st {
 	case StateReady, StateBusy, StatePaused:
 		// Something running to freeze.
@@ -252,6 +258,9 @@ func (m *Manager) Restore(id, name string) (*VM, error) {
 	if !ok {
 		return nil, fmt.Errorf("unknown vm %s", id)
 	}
+	if vm.isRaw() {
+		return nil, fmt.Errorf("restore is not supported for raw (iso) vm %s", id)
+	}
 	switch st := vm.Info().State; st {
 	case StateReady, StateBusy, StatePaused:
 		// A live machine to roll back.
@@ -278,6 +287,9 @@ func (m *Manager) Restore(id, name string) (*VM, error) {
 // holding the old VNC/agent addresses reconnects.
 func (m *Manager) relaunchFromSnapshot(vm *VM, snapPath, verb string) (*VM, error) {
 	id := vm.ID
+	if vm.isRaw() {
+		return nil, fmt.Errorf("restore is not supported for raw (iso) vm %s", id)
+	}
 	if !m.backend.Capabilities().Snapshot {
 		return nil, fmt.Errorf("backend %s cannot restore vms", m.backend.Name())
 	}
@@ -321,6 +333,8 @@ func (m *Manager) relaunchFromSnapshot(vm *VM, snapPath, verb string) (*VM, erro
 		Volume:    old.Volume,
 		Workspace: old.Workspace,
 		Headless:  old.Headless,
+		Raw:       old.Raw,
+		ImageKind: old.ImageKind,
 		vncPass:   vm.VNCPassword(),
 		forwards:  inst.Forwards,
 		cmd:       cmd,

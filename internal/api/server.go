@@ -57,6 +57,17 @@ type Server struct {
 
 	polMu    sync.Mutex
 	policies map[string]egress.Policy // per-desktop egress policy
+
+	// noVNCHandler is the noVNC FileServer, built once at construction
+	// (the assets are version-pinned) instead of per request. Built lazily
+	// for Servers assembled as struct literals (some tests do).
+	novncMu      sync.Mutex
+	noVNCHandler http.Handler
+	agentProxyMu sync.Mutex
+	agentProxies map[string]*httputil.ReverseProxy // built once per agent path template
+	probeMu      sync.Mutex
+	voxlCache    map[string]voxlProbeEntry
+	agentReady   map[string]agentReadyEntry
 }
 
 // New builds a Server. volumes and cat may be nil when those are disabled.
@@ -64,11 +75,25 @@ func New(mgr *desktop.Manager, p *desktop.Pool, cfg *desktop.Config, volumes *vo
 	if log == nil {
 		log = io.Discard
 	}
-	return &Server{
+	s := &Server{
 		mgr: mgr, pool: p, cfg: cfg, volumes: volumes, catalog: cat, log: log,
 		started: time.Now(), web: web.Handler(), policies: map[string]egress.Policy{},
-		pulls: newPullRegistry(),
+		pulls:        newPullRegistry(),
+		agentProxies: map[string]*httputil.ReverseProxy{},
+		voxlCache:    map[string]voxlProbeEntry{},
+		agentReady:   map[string]agentReadyEntry{},
 	}
+	// Build the noVNC file server once here, not per request (see novnc).
+	s.noVNCHandler = buildNoVNCHandler(noVNCDirOf(cfg))
+	return s
+}
+
+// noVNCDirOf is the noVNC asset directory for a (possibly nil) config.
+func noVNCDirOf(cfg *desktop.Config) string {
+	if cfg == nil {
+		return ""
+	}
+	return cfg.NoVNCDir
 }
 
 // effectivePolicy merges a request's allow/deny with the daemon defaults. A
@@ -82,6 +107,9 @@ func (s *Server) effectivePolicy(allow, deny []string) egress.Policy {
 
 func (s *Server) setPolicy(id string, p egress.Policy) {
 	s.polMu.Lock()
+	if s.policies == nil {
+		s.policies = map[string]egress.Policy{}
+	}
 	s.policies[id] = p
 	s.polMu.Unlock()
 }
@@ -90,6 +118,106 @@ func (s *Server) policyFor(id string) egress.Policy {
 	s.polMu.Lock()
 	defer s.polMu.Unlock()
 	return s.policies[id]
+}
+
+// deletePolicy drops a desktop's egress policy. A destroyed desktop keeps
+// nothing, and a leaked entry would otherwise sit in the map forever (and
+// wrongly apply if an id were ever reused).
+func (s *Server) deletePolicy(id string) {
+	s.polMu.Lock()
+	delete(s.policies, id)
+	s.polMu.Unlock()
+}
+
+// deleteVMState drops everything keyed by a desktop id: its egress policy
+// and its probe caches (voxl reachability, agent readiness). Called on
+// every destroy path in this file.
+func (s *Server) deleteVMState(id string) {
+	s.deletePolicy(id)
+	s.probeMu.Lock()
+	delete(s.voxlCache, id)
+	delete(s.agentReady, id)
+	s.probeMu.Unlock()
+}
+
+// pruneStaleVMState drops per-desktop state for ids the manager no longer
+// knows. The expiry reaper lives in lifecycle.go (expireDesktops), which
+// this file cannot reach, so list() — polled constantly by the dashboard —
+// calls this to collect whatever expiry (or any missed destroy) left
+// behind. Integrator note: expireDesktops can simply call deleteVMState(id)
+// where it destroys/clears a deadline, and then this is only a backstop.
+// A still-booting VM is already in the manager's map before its policy is
+// set, so pruning can never drop a live desktop's entry.
+func (s *Server) pruneStaleVMState() {
+	if s.mgr == nil {
+		return
+	}
+	live := make(map[string]bool)
+	for _, info := range s.mgr.List() {
+		live[info.ID] = true
+	}
+	s.polMu.Lock()
+	for id := range s.policies {
+		if !live[id] {
+			delete(s.policies, id)
+		}
+	}
+	s.polMu.Unlock()
+	s.probeMu.Lock()
+	for id := range s.voxlCache {
+		if !live[id] {
+			delete(s.voxlCache, id)
+		}
+	}
+	for id := range s.agentReady {
+		if !live[id] {
+			delete(s.agentReady, id)
+		}
+	}
+	s.probeMu.Unlock()
+}
+
+// egressPolicyNonEmpty reports whether a policy restricts anything. A raw
+// ISO guest runs no agent and no warmbox proxy plumbing the daemon can
+// enforce such a policy through, so a non-empty effective policy on a raw
+// image is refused at create time rather than silently unenforced.
+func egressPolicyNonEmpty(p egress.Policy) bool {
+	return len(p.Allow) > 0 || len(p.Deny) > 0
+}
+
+// imageKindOf asks the manager for an image's boot kind ("iso" for a raw
+// ISO image). It is the single seam for the desktop package's exported
+// ImageKind helper; a nil manager (struct-literal Servers in tests) simply
+// knows no kinds.
+func (s *Server) imageKindOf(name string) (string, bool) {
+	if s == nil || s.mgr == nil || name == "" {
+		return "", false
+	}
+	return s.mgr.ImageKind(name)
+}
+
+// imageIsRaw reports whether a named image is a raw ISO image.
+func (s *Server) imageIsRaw(name string) bool {
+	kind, _ := s.imageKindOf(name)
+	return kind == "iso"
+}
+
+// vmIsRaw reports whether a booted VM is a raw ISO guest. vm.Raw is the
+// authority once the VM exists (set by the desktop package at boot, like
+// VM.Headless); callers check it first and use imageIsRaw only before a
+// VM exists.
+func vmIsRaw(vm *desktop.VM) bool {
+	return vm != nil && vm.Raw
+}
+
+// canonicalImageName resolves a requested image name against this daemon's
+// default, tolerating a nil config.
+func (s *Server) canonicalImageName(name string) string {
+	def := ""
+	if s != nil && s.cfg != nil {
+		def = s.cfg.Image
+	}
+	return desktop.CanonicalImage(name, def)
 }
 
 // EgressPolicyForIP resolves the policy for a guest by its address. The egress
@@ -549,9 +677,25 @@ func (s *Server) createDesktop(w http.ResponseWriter, r *http.Request, req creat
 		// default-sized warm VM.
 		s.createImage(w, r, "", pol, req.CPUs, req.MemMiB)
 	default:
+		// A raw default image must never be served from the warm pool:
+		// boot it on demand through createImage, which also handles the
+		// raw egress-policy refusal and skips the readiness wait.
+		if s.imageIsRaw(s.canonicalImageName("")) {
+			s.createImage(w, r, "", pol, req.CPUs, req.MemMiB)
+			return
+		}
 		vm, err := s.pool.Acquire(r.Context())
 		if err != nil {
 			s.failAcquire(w, r, err)
+			return
+		}
+		if vmIsRaw(vm) {
+			// Defensive: the pool should never hold a raw VM, but if the
+			// default image changed under it, release this one and boot
+			// the raw image explicitly instead of leasing it.
+			_ = s.pool.Release(vm)
+			s.deleteVMState(vm.ID)
+			s.createImage(w, r, "", pol, req.CPUs, req.MemMiB)
 			return
 		}
 		ws, _ := s.callerScope(r)
@@ -634,20 +778,36 @@ func (s *Server) createImage(w http.ResponseWriter, r *http.Request, name string
 	// like with like and an unnamed create can be served from the warm pool.
 	deflt := desktop.DefaultFor(s.cfg.Image)
 	name = desktop.CanonicalImage(name, s.cfg.Image)
-	if name == deflt && cpus == 0 && mem == 0 {
+	raw := s.imageIsRaw(name)
+	if raw && egressPolicyNonEmpty(pol) {
+		// Unenforceable: a raw ISO runs no guest agent, so there is
+		// nothing inside it to honour an egress policy with. Refuse
+		// before booting (and before touching the pool).
+		writeErr(w, r, http.StatusBadRequest, "raw_egress_unsupported",
+			"a raw ISO image cannot enforce an egress policy; create it without allow/deny restrictions", nil)
+		return
+	}
+	if name == deflt && cpus == 0 && mem == 0 && !raw {
 		vm, err := s.pool.Acquire(r.Context())
 		if err != nil {
 			s.failAcquire(w, r, err)
 			return
 		}
-		ws, _ := s.callerScope(r)
-		vm.SetWorkspace(ws)
-		s.setPolicy(vm.ID, pol)
-		s.recordDesktop(vm.ID, "", "ready", "", 0, ws)
-		out := map[string]any{"id": vm.ID}
-		screenLinks(out, vm)
-		writeJSON(w, http.StatusCreated, out)
-		return
+		if vmIsRaw(vm) {
+			// The pool must never serve a raw VM. Release this one and
+			// fall through to the explicit boot below.
+			_ = s.pool.Release(vm)
+			s.deleteVMState(vm.ID)
+		} else {
+			ws, _ := s.callerScope(r)
+			vm.SetWorkspace(ws)
+			s.setPolicy(vm.ID, pol)
+			s.recordDesktop(vm.ID, "", "ready", "", 0, ws)
+			out := map[string]any{"id": vm.ID}
+			screenLinks(out, vm)
+			writeJSON(w, http.StatusCreated, out)
+			return
+		}
 	}
 
 	id := desktop.NewID()
@@ -660,9 +820,38 @@ func (s *Server) createImage(w http.ResponseWriter, r *http.Request, name string
 		s.fail(w, r, http.StatusBadRequest, "desktop_boot_failed", "could not boot that image: "+err.Error(), err)
 		return
 	}
+	// vm.Raw is authoritative once the VM exists; keep it even if the
+	// pre-boot ImageKind lookup missed the image.
+	raw = raw || vmIsRaw(vm)
+	if raw && egressPolicyNonEmpty(pol) {
+		_ = s.mgr.Destroy(vm.ID)
+		s.deleteVMState(vm.ID)
+		writeErr(w, r, http.StatusBadRequest, "raw_egress_unsupported",
+			"a raw ISO image cannot enforce an egress policy; create it without allow/deny restrictions", nil)
+		return
+	}
 	ws, _ := s.callerScope(r)
 	vm.SetWorkspace(ws)
 	s.setPolicy(id, pol)
+	if raw {
+		// A raw ISO guest never reports warmbox readiness (there is no
+		// warmbox init in it), so waiting would just burn the whole
+		// timeout. The process is alive if it has not already exited —
+		// that is the contract for a 201 here.
+		select {
+		case <-vm.Done():
+			_ = s.mgr.Destroy(vm.ID)
+			s.deleteVMState(vm.ID)
+			s.fail(w, r, http.StatusBadGateway, "desktop_boot_failed", "the desktop failed to boot", vm.ExitError())
+			return
+		default:
+		}
+		s.recordDesktop(id, "", "ready", "", 0, ws)
+		out := map[string]any{"id": vm.ID, "raw": true}
+		screenLinks(out, vm)
+		writeJSON(w, http.StatusCreated, out)
+		return
+	}
 	s.recordDesktop(id, "", "booting", "", 0, ws)
 	wctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 	defer cancel()
@@ -695,6 +884,7 @@ func screenLinks(out map[string]any, vm *desktop.VM) {
 func (s *Server) waitOrFail(w http.ResponseWriter, r *http.Request, ctx context.Context, vm *desktop.VM) bool {
 	if _, err := s.mgr.WaitReady(ctx, vm.ID); err != nil {
 		_ = s.mgr.Destroy(vm.ID)
+		s.deleteVMState(vm.ID)
 		switch {
 		case errors.Is(err, context.Canceled):
 			s.fail(w, r, http.StatusGatewayTimeout, "desktop_not_ready", "the desktop was still booting when the client disconnected", err)
@@ -725,6 +915,30 @@ type ImageStatus struct {
 	Detail string `json:"detail,omitempty"`
 	Done   int64  `json:"done,omitempty"`
 	Total  int64  `json:"total,omitempty"`
+	// Kind is the image's boot kind when the installed meta (or the
+	// manager's ImageKind lookup) declares one — "iso" for a raw ISO
+	// image, "overlay"/"efi" for the kinds built here. Empty when
+	// unknown (older meta.json, or a catalogue image not yet installed).
+	Kind string `json:"kind,omitempty"`
+	// Arch is the guest architecture when the installed meta declares one.
+	Arch string `json:"arch,omitempty"`
+	// Raw reports a raw ISO image: it boots with no guest agent.
+	Raw bool `json:"raw,omitempty"`
+}
+
+// fillStatusKindArch surfaces kind/arch/raw on a status row from the
+// installed image's meta, falling back to the manager's ImageKind lookup
+// for the kind when the meta does not declare one (an older meta.json
+// may carry no kind even though the files on disk resolve to one).
+func (s *Server) fillStatusKindArch(st *ImageStatus, meta desktop.ImageMeta) {
+	st.Kind = meta.Kind
+	if st.Kind == "" {
+		if kind, ok := s.imageKindOf(st.Name); ok {
+			st.Kind = kind
+		}
+	}
+	st.Arch = meta.Arch
+	st.Raw = st.Kind == "iso"
 }
 
 // imageStatuses merges the two things that describe an image: whether it is
@@ -735,7 +949,16 @@ type ImageStatus struct {
 // a local config; the installed list alone is why the page had nothing to say
 // about an image that exists and could be fetched, but has not been.
 func (s *Server) imageStatuses() []ImageStatus {
-	installed := s.mgr.ImageMetas()
+	return s.imageStatusesFrom(s.mgr.ImageMetas())
+}
+
+// imageStatusesFrom is imageStatuses over an already-taken ImageMetas
+// snapshot. The images handler needs the same metas for its "image_meta"
+// field, so taking the snapshot once there (instead of re-reading every
+// image's meta.json a second time) is the efficiency win available from
+// this file; a cached snapshot inside the desktop package would be the
+// integrator's further half.
+func (s *Server) imageStatusesFrom(installed map[string]desktop.ImageMeta) []ImageStatus {
 	out := make([]ImageStatus, 0, len(installed))
 	known := make(map[string]bool, len(installed))
 
@@ -746,6 +969,7 @@ func (s *Server) imageStatuses() []ImageStatus {
 			// The installed image is the authority on what it is: its meta.json
 			// is what the daemon actually acts on.
 			st.Installed, st.Headless, st.State = true, meta.Headless, "installed"
+			s.fillStatusKindArch(&st, meta)
 		} else {
 			st.State = "available"
 		}
@@ -755,9 +979,11 @@ func (s *Server) imageStatuses() []ImageStatus {
 		if known[name] {
 			continue
 		}
-		out = append(out, ImageStatus{
+		st := ImageStatus{
 			Name: name, Headless: meta.Headless, Installed: true, State: "installed",
-		})
+		}
+		s.fillStatusKindArch(&st, meta)
+		out = append(out, st)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 
@@ -834,6 +1060,7 @@ func (s *Server) runImagePull(job *imagePull, c imagecfg.Config) {
 	if err != nil {
 		fmt.Fprintf(s.log, "image %s: pull failed: %v\n", c.Name, err)
 	} else {
+		s.mgr.InvalidateImageCache()
 		fmt.Fprintf(s.log, "image %s: installed\n", c.Name)
 	}
 	job.finish(err)
@@ -916,10 +1143,13 @@ func (p *imagePull) finish(err error) {
 // knows about but that are not installed. images and image_meta are the plain
 // shape older clients read; catalogue is what the dashboard renders.
 func (s *Server) images(w http.ResponseWriter, r *http.Request) {
+	// One ImageMetas snapshot feeds both image_meta and the catalogue:
+	// each snapshot re-reads every installed image's meta.json.
+	metas := s.mgr.ImageMetas()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"images":     s.mgr.Images(),
-		"image_meta": s.mgr.ImageMetas(),
-		"catalogue":  s.imageStatuses(),
+		"image_meta": metas,
+		"catalogue":  s.imageStatusesFrom(metas),
 	})
 }
 
@@ -932,6 +1162,15 @@ func (s *Server) images(w http.ResponseWriter, r *http.Request) {
 // than the one on screen is the kind of thing nobody notices until they are
 // staring at the wrong desktop.
 func (s *Server) createWithVolume(w http.ResponseWriter, r *http.Request, name, imageName string, pol egress.Policy, cpus, mem uint) {
+	// Checked before the volume branch does any work: a raw ISO boots its
+	// own installer/live environment with no warmbox volume plumbing, so
+	// volume+iso can never be honoured. Naming no image still counts —
+	// the canonical default may itself be raw.
+	if s.imageIsRaw(s.canonicalImageName(imageName)) {
+		writeErr(w, r, http.StatusBadRequest, "raw_volume_unsupported",
+			"a volume cannot be attached to a raw ISO image", nil)
+		return
+	}
 	if !s.volumesEnabled(w, r) {
 		return
 	}
@@ -960,6 +1199,17 @@ func (s *Server) createWithVolume(w http.ResponseWriter, r *http.Request, name, 
 	if err != nil {
 		s.unlockVolume(name, id)
 		s.fail(w, r, http.StatusBadRequest, "desktop_boot_failed", "could not boot that image: "+err.Error(), err)
+		return
+	}
+	if vmIsRaw(vm) {
+		// Defensive twin of the pre-boot check above: if the booted VM
+		// is raw despite ImageKind saying otherwise, destroy it. The
+		// destroy hook commits and releases the volume lease, exactly as
+		// on the waitOrFail failure path below.
+		_ = s.mgr.Destroy(vm.ID)
+		s.deleteVMState(vm.ID)
+		writeErr(w, r, http.StatusBadRequest, "raw_volume_unsupported",
+			"a volume cannot be attached to a raw ISO image", nil)
 		return
 	}
 	vm.SetWorkspace(ws)
@@ -1033,7 +1283,10 @@ func (s *Server) dash(w http.ResponseWriter, r *http.Request) {
 	pass := vm.VNCPassword()
 
 	src := "/vnc/" + id + "/vnc.html?autoconnect=1&resize=scale&show_dot=1&path=/websockify/" + id
-	if r.URL.Query().Get("classic") != "" || !s.voxlUp(r.Context(), vm) {
+	// A raw ISO runs no voxl streamer (and no agent that could start one):
+	// force the noVNC branch and skip the probe entirely. vmIsRaw is
+	// first so the short-circuit never evaluates voxlUp for a raw VM.
+	if vmIsRaw(vm) || r.URL.Query().Get("classic") != "" || !s.voxlUp(r.Context(), vm) {
 		if pass != "" {
 			src += "&password=" + url.QueryEscape(pass)
 		}
@@ -1047,10 +1300,22 @@ func (s *Server) dash(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, consoleHTML, src)
 }
 
+// voxlCacheTTL bounds how long a voxl probe answer is reused per VM. The
+// /d/ page is polled and reloaded often, and a guest without voxl paid a
+// dial (and up to the probe timeout) on every single load; 20s keeps the
+// answer fresh enough that a streamer starting is noticed promptly.
+const voxlCacheTTL = 20 * time.Second
+
+type voxlProbeEntry struct {
+	up bool
+	at time.Time
+}
+
 // voxlUp reports whether this desktop's streamer answers. Images built before
 // voxl have nothing on the port, so the console falls back to noVNC instead of
 // showing a page that can never connect. The probe is cheap and host-local: the
 // guest is on the NAT next door, and the timeout only costs the page it is on.
+// The result (either way) is cached per VM for voxlCacheTTL.
 func (s *Server) voxlUp(ctx context.Context, vm *desktop.VM) bool {
 	if s.cfg == nil {
 		return false
@@ -1060,23 +1325,44 @@ func (s *Server) voxlUp(ctx context.Context, vm *desktop.VM) bool {
 	if port <= 0 || ip == "" {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	if vm.ID != "" {
+		s.probeMu.Lock()
+		if e, ok := s.voxlCache[vm.ID]; ok && time.Since(e.at) < voxlCacheTTL {
+			up := e.up
+			s.probeMu.Unlock()
+			return up
+		}
+		s.probeMu.Unlock()
+	}
+
+	up := false
+	pctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+	req, err := http.NewRequestWithContext(pctx, http.MethodGet,
 		"http://"+net.JoinHostPort(ip, strconv.Itoa(port))+"/healthz", nil)
-	if err != nil {
-		return false
+	if err == nil {
+		if resp, rerr := guestTransport.RoundTrip(req); rerr == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+			resp.Body.Close()
+			up = resp.StatusCode == http.StatusOK
+		}
 	}
-	resp, err := guestTransport.RoundTrip(req)
-	if err != nil {
-		return false
+
+	if vm.ID != "" {
+		s.probeMu.Lock()
+		if s.voxlCache == nil {
+			s.voxlCache = map[string]voxlProbeEntry{}
+		}
+		s.voxlCache[vm.ID] = voxlProbeEntry{up: up, at: time.Now()}
+		s.probeMu.Unlock()
 	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
-	return resp.StatusCode == http.StatusOK
+	return up
 }
 
 func (s *Server) list(w http.ResponseWriter, r *http.Request) {
+	// Collect per-desktop state left behind by destroys this handler did
+	// not see — notably the expiry reaper in lifecycle.go.
+	s.pruneStaleVMState()
 	ws, admin := s.callerScope(r)
 	var infos []desktop.Info
 	for _, info := range s.mgr.List() {
@@ -1149,6 +1435,7 @@ func (s *Server) destroy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
 	}
+	s.deleteVMState(id)
 	if s.catalog != nil {
 		_ = s.catalog.DeleteDesktop(id)
 	}
@@ -1338,6 +1625,7 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 			// takes its place.
 			fmt.Fprintf(s.log, "api: desktop %s refused: %v\n", id, err)
 			_ = s.mgr.Destroy(id)
+			s.deleteVMState(id)
 			writeErr(w, r, http.StatusConflict, "guest_address_in_use",
 				"this desktop got an address that is already in use", nil)
 			return
@@ -1395,11 +1683,60 @@ var guestTransport = &http.Transport{
 // agent" even though nothing was wrong.
 const agentReadyTimeout = 60 * time.Second
 
+// agentReadyCacheTTL is how long a successful agent probe is trusted
+// per VM. Steady-state calls mostly take the ready fast path below and
+// never dial at all; the cache records the last confirmed target (and
+// covers the brief window where the VM is ready but its target has not
+// been recomputed yet).
+const agentReadyCacheTTL = 5 * time.Second
+
+type agentReadyEntry struct {
+	target  string
+	expires time.Time
+}
+
+func (s *Server) cachedAgentTarget(id string) (string, bool) {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	e, ok := s.agentReady[id]
+	if !ok {
+		return "", false
+	}
+	if time.Now().After(e.expires) {
+		delete(s.agentReady, id)
+		return "", false
+	}
+	return e.target, true
+}
+
+func (s *Server) noteAgentReady(id, target string) {
+	if id == "" || target == "" {
+		return
+	}
+	s.probeMu.Lock()
+	if s.agentReady == nil {
+		s.agentReady = map[string]agentReadyEntry{}
+	}
+	s.agentReady[id] = agentReadyEntry{target: target, expires: time.Now().Add(agentReadyCacheTTL)}
+	s.probeMu.Unlock()
+}
+
 // waitForGuestAgent waits until the guest's agent answers, and returns the
 // address to reach it on. A desktop that is already up but whose agent is
 // genuinely gone fails sooner than one that is still booting: the difference
 // matters to a caller deciding whether to retry.
+//
+// A desktop that is already ready takes the fast path: no probe dial at
+// all. The reverse proxy's own dial is the probe, and its ErrorHandler
+// answers agent_unreachable if the agent really is gone — cheaper and
+// no slower than dialling twice, once to check and once to proxy. The
+// probe loop below is only for a desktop still coming up, where the VM
+// announces ready a moment before its agent starts listening.
 func (s *Server) waitForGuestAgent(r *http.Request, vm *desktop.VM) (string, bool) {
+	if vmIsRaw(vm) {
+		// agentProxy answers raw_no_agent before calling this; defensive.
+		return "", false
+	}
 	// One deadline for the whole wait, so a caller waits for the agent for at
 	// most agentReadyTimeout in total, not once for the boot and again for
 	// the agent.
@@ -1408,10 +1745,21 @@ func (s *Server) waitForGuestAgent(r *http.Request, vm *desktop.VM) (string, boo
 	defer cancel()
 
 	booting := vm.Info().State != desktop.StateReady
-	if booting {
-		if _, err := s.mgr.WaitReady(ctx, vm.ID); err != nil {
-			return "", false
+	if !booting {
+		// Steady state: skip the probe dial entirely.
+		if t, ok := s.cachedAgentTarget(vm.ID); ok {
+			if cur := vm.Target(s.cfg.AgentPort); cur == "" || cur == t {
+				return t, true
+			}
 		}
+		if t := vm.Target(s.cfg.AgentPort); t != "" {
+			s.noteAgentReady(vm.ID, t)
+			return t, true
+		}
+		// Ready but no target yet: fall through to the wait loop with the
+		// short ready budget, as before.
+	} else if _, err := s.mgr.WaitReady(ctx, vm.ID); err != nil {
+		return "", false
 	}
 	// The agent comes up around the same time as the VM does; give it a
 	// moment past readiness, but not the whole timeout for a desktop that was
@@ -1420,10 +1768,19 @@ func (s *Server) waitForGuestAgent(r *http.Request, vm *desktop.VM) (string, boo
 	if !booting {
 		budget = time.Now().Add(10 * time.Second)
 	}
+	// One ticker for the whole loop, rather than a fresh time.After timer
+	// on every iteration.
+	tick := time.NewTicker(200 * time.Millisecond)
+	defer tick.Stop()
 	for {
+		// A concurrent call may have confirmed the agent while we waited.
+		if t, ok := s.cachedAgentTarget(vm.ID); ok {
+			return t, true
+		}
 		if t := vm.Target(s.cfg.AgentPort); t != "" {
 			if conn, err := vnc.Dial(t); err == nil {
 				conn.Close()
+				s.noteAgentReady(vm.ID, t)
 				return t, true
 			}
 		}
@@ -1433,9 +1790,103 @@ func (s *Server) waitForGuestAgent(r *http.Request, vm *desktop.VM) (string, boo
 		select {
 		case <-ctx.Done():
 			return "", false
-		case <-time.After(200 * time.Millisecond):
+		case <-tick.C:
 		}
 	}
+}
+
+// agentProxyTarget carries the per-request routing (which VM's agent, and
+// the concrete agent path with its run/session id) into the Director of a
+// ReverseProxy built once and shared across requests.
+type agentProxyTarget struct {
+	target string
+	path   string
+}
+
+type agentProxyCtxKey struct{}
+
+// agentProxyBuffers is the shared 32KiB buffer pool for agent reverse
+// proxies: a fresh []byte per request (the ReverseProxy default) churns
+// the allocator on every file transfer and exec.
+var agentProxyBuffers = &pooledBufferPool{
+	pool: sync.Pool{New: func() any { return make([]byte, 32<<10) }},
+}
+
+type pooledBufferPool struct {
+	pool sync.Pool
+}
+
+func (p *pooledBufferPool) Get() []byte { return p.pool.Get().([]byte) }
+
+func (p *pooledBufferPool) Put(b []byte) {
+	if cap(b) >= 32<<10 {
+		p.pool.Put(b)
+	}
+}
+
+// agentPathTemplate collapses a concrete agent path to its route template
+// ("/runs/<id>/stream" -> "/runs/{run}/stream") so proxies are built once
+// per agent path, not once per run id or per request.
+func agentPathTemplate(path string) string {
+	parts := strings.Split(path, "/")
+	if len(parts) >= 3 && parts[2] != "" && (parts[1] == "runs" || parts[1] == "sessions") {
+		parts[2] = "{run}"
+		return strings.Join(parts, "/")
+	}
+	return path
+}
+
+// isAgentStreamTemplate reports whether a route template is an SSE stream:
+// the run stream and the session output feed (the guest serves both from
+// the same handler). Only these get FlushInterval -1.
+func isAgentStreamTemplate(template string) bool {
+	return template == "/runs/{run}/stream" || template == "/sessions/{run}/output"
+}
+
+// agentProxyFor returns the shared ReverseProxy for an agent path
+// template, building it on first use. ReverseProxy is safe for concurrent
+// use; the per-VM target and concrete path ride in the request context
+// for the Director, and the ErrorHandler uses the request it is handed
+// (which carries the request id) instead of a captured one.
+func (s *Server) agentProxyFor(template string) *httputil.ReverseProxy {
+	s.agentProxyMu.Lock()
+	defer s.agentProxyMu.Unlock()
+	if s.agentProxies == nil {
+		s.agentProxies = map[string]*httputil.ReverseProxy{}
+	}
+	if p, ok := s.agentProxies[template]; ok {
+		return p
+	}
+	flush := time.Duration(0)
+	if isAgentStreamTemplate(template) {
+		// Flush immediately so Server-Sent Events (run/session output)
+		// stream instead of being buffered until the response ends.
+		// Everywhere else the default buffering applies.
+		flush = -1
+	}
+	p := &httputil.ReverseProxy{
+		FlushInterval: flush,
+		BufferPool:    agentProxyBuffers,
+		Director: func(req *http.Request) {
+			tc, _ := req.Context().Value(agentProxyCtxKey{}).(agentProxyTarget)
+			if tc.target == "" {
+				return
+			}
+			req.URL = &url.URL{
+				Scheme:   "http",
+				Host:     tc.target,
+				Path:     tc.path,
+				RawQuery: req.URL.RawQuery,
+			}
+			req.Host = tc.target
+		},
+		Transport: guestTransport,
+		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
+			s.fail(w, req, http.StatusBadGateway, "agent_unreachable", "could not reach the desktop's agent", err)
+		},
+	}
+	s.agentProxies[template] = p
+	return p
 }
 
 // agentProxy forwards a request to warmbox-agent inside the guest, preserving
@@ -1443,6 +1894,15 @@ func (s *Server) waitForGuestAgent(r *http.Request, vm *desktop.VM) (string, boo
 func (s *Server) agentProxy(w http.ResponseWriter, r *http.Request, id, agentPath string) {
 	vm, ok := s.visibleVM(w, r, id)
 	if !ok {
+		return
+	}
+	if vmIsRaw(vm) {
+		// A raw ISO runs no guest agent, ever: answer at once instead of
+		// waiting out the readiness timeout for an agent that cannot
+		// come up. This is the one agentProxy entry, so it covers
+		// exec/files/runs/sessions alike.
+		writeErr(w, r, http.StatusConflict, "raw_no_agent",
+			"this desktop is a raw ISO image and runs no guest agent", nil)
 		return
 	}
 	if vm.Info().State == desktop.StateHibernated {
@@ -1455,21 +1915,9 @@ func (s *Server) agentProxy(w http.ResponseWriter, r *http.Request, id, agentPat
 			"the desktop is not ready yet", map[string]any{"retryable": true})
 		return
 	}
-	u := &url.URL{Scheme: "http", Host: target, Path: agentPath, RawQuery: r.URL.RawQuery}
-	proxy := &httputil.ReverseProxy{
-		// Flush immediately so Server-Sent Events (run/session output) stream
-		// instead of being buffered until the response ends.
-		FlushInterval: -1,
-		Director: func(req *http.Request) {
-			req.URL = u
-			req.Host = target
-		},
-		Transport: guestTransport,
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			s.fail(w, r, http.StatusBadGateway, "agent_unreachable", "could not reach the desktop's agent", err)
-		},
-	}
-	proxy.ServeHTTP(w, r)
+	proxy := s.agentProxyFor(agentPathTemplate(agentPath))
+	ctx := context.WithValue(r.Context(), agentProxyCtxKey{}, agentProxyTarget{target: target, path: agentPath})
+	proxy.ServeHTTP(w, r.WithContext(ctx))
 }
 func (s *Server) agentExec(w http.ResponseWriter, r *http.Request) {
 	s.agentProxy(w, r, r.PathValue("id"), "/exec")
@@ -1655,13 +2103,38 @@ func (s *Server) voxlRequest(w http.ResponseWriter, r *http.Request, vm *desktop
 	return true
 }
 
+// noVNCCacheControl is the Cache-Control for noVNC assets. They are
+// version-pinned (v1.6.0 ships with this daemon), so browsers may keep
+// them for a week instead of re-downloading the JS on every console open.
+const noVNCCacheControl = "public, max-age=604800"
+
+// buildNoVNCHandler builds the noVNC file server (once) with its
+// long-lived cache header. Called from New and, lazily, for
+// struct-literal Servers.
+func buildNoVNCHandler(dir string) http.Handler {
+	files := http.FileServer(http.Dir(dir))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", noVNCCacheControl)
+		files.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) noVNCFileServer() http.Handler {
+	s.novncMu.Lock()
+	defer s.novncMu.Unlock()
+	if s.noVNCHandler == nil {
+		s.noVNCHandler = buildNoVNCHandler(noVNCDirOf(s.cfg))
+	}
+	return s.noVNCHandler
+}
+
 func (s *Server) novnc(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if _, ok := s.visibleVM(w, r, id); !ok {
 		return
 	}
 	prefix := "/vnc/" + id + "/"
-	http.StripPrefix(prefix, http.FileServer(http.Dir(s.cfg.NoVNCDir))).ServeHTTP(w, r)
+	http.StripPrefix(prefix, s.noVNCFileServer()).ServeHTTP(w, r)
 }
 
 // webui serves the embedded dashboard (React SPA). Unknown non-API paths fall

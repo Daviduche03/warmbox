@@ -147,6 +147,12 @@ func nextBackoff(current time.Duration) time.Duration {
 }
 
 func (p *Pool) bootOne(ctx context.Context) (*VM, error) {
+	// An iso image is never poolable: its install disk is single-writer
+	// and its "ready" is the hypervisor process, not a bootable desktop
+	// waiting for a lease. Refuse before touching the backend.
+	if kind, ok := p.mgr.ImageKind(""); ok && kind == "iso" {
+		return nil, fmt.Errorf("the warm pool does not boot iso image %q (installer images are single-boot, single-writer)", CanonicalImage("", p.mgr.cfg.Image))
+	}
 	id := NewID()
 	vm, err := p.mgr.Start(id)
 	if err != nil {

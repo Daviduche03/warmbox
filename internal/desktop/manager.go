@@ -11,7 +11,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -26,6 +28,12 @@ type Manager struct {
 
 	mu  sync.Mutex
 	vms map[string]*VM
+
+	// imgLocks is the per-image single-writer lock for iso images: one
+	// VM may hold a given installer's disk.raw at a time (map+mutex,
+	// modelled on the server's volume lease). Values are owning VM ids.
+	imgLockMu sync.Mutex
+	imgLocks  map[string]string
 }
 
 // NewManager creates a Manager using the backend named in cfg (default vfkit).
@@ -72,6 +80,11 @@ type StartSpec struct {
 	// CPUs and MemMiB override the daemon's per-VM defaults when non-zero.
 	CPUs   uint
 	MemMiB uint
+	// BootPhase overrides boot-order auto-detection for iso images:
+	// "install" (boot the CD, order d), "installed" (boot the disk,
+	// order c), or "" (meta.json Boot, else auto-detect from the disk).
+	// "c"/"d" are accepted as aliases.
+	BootPhase string
 }
 
 // Start launches a new microVM from the default image and returns it (state =
@@ -86,6 +99,61 @@ func (m *Manager) Start(id string) (*VM, error) { return m.start(StartSpec{ID: i
 // vCPU/memory requests (which rule out a warm-pool VM: those are sized when
 // they are booted).
 func (m *Manager) StartDesktop(spec StartSpec) (*VM, error) { return m.start(spec) }
+
+// lockImage takes the single-writer lock for an iso image. A second
+// writer on the same disk.raw would corrupt the install, so this
+// refuses rather than queues: the caller can see which VM holds it.
+func (m *Manager) lockImage(name, owner string) error {
+	m.imgLockMu.Lock()
+	defer m.imgLockMu.Unlock()
+	if m.imgLocks == nil {
+		m.imgLocks = map[string]string{}
+	}
+	if held, ok := m.imgLocks[name]; ok && held != owner {
+		return fmt.Errorf("image %q is already in use by vm %s (iso images have a single writable install disk)", name, held)
+	}
+	m.imgLocks[name] = owner
+	return nil
+}
+
+func (m *Manager) unlockImage(name, owner string) {
+	if m == nil || name == "" {
+		return
+	}
+	m.imgLockMu.Lock()
+	defer m.imgLockMu.Unlock()
+	if cur, ok := m.imgLocks[name]; ok && cur == owner {
+		delete(m.imgLocks, name)
+	}
+}
+
+// normalizeBootOrder maps a boot-phase/boot string onto a QEMU boot
+// order letter, or "" when it carries no opinion.
+func normalizeBootOrder(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "c", "disk", "hd", "harddisk", "hard-disk", "installed":
+		return "c"
+	case "d", "cd", "cdrom", "cd-rom", "iso", "install", "installer":
+		return "d"
+	default:
+		return ""
+	}
+}
+
+// resolveBootOrder: explicit StartSpec wins, then meta.json Boot, then
+// auto-detection from the install disk (installed -> c, fresh -> d).
+func resolveBootOrder(specPhase, metaBoot, diskPath string) string {
+	if v := normalizeBootOrder(specPhase); v != "" {
+		return v
+	}
+	if v := normalizeBootOrder(metaBoot); v != "" {
+		return v
+	}
+	if installed, err := DetectInstalled(diskPath); err == nil && installed {
+		return "c"
+	}
+	return "d"
+}
 
 func (m *Manager) start(spec StartSpec) (*VM, error) {
 	id, volumeName, volumeImage := spec.ID, spec.VolumeName, spec.VolumeImage
@@ -178,7 +246,89 @@ func (m *Manager) start(spec StartSpec) (*VM, error) {
 		Input:      input,
 		ControlDir: dir,
 	}
+	var lockedImage string
 	switch img.kind {
+	case "iso":
+		if volumeImage != "" {
+			return nil, fmt.Errorf("volume attach is not supported for iso image %q: its disk.raw is the install target", img.name)
+		}
+		if _, err := os.Stat(img.iso); err != nil {
+			return nil, fmt.Errorf("iso image %s: %w", img.iso, err)
+		}
+		if _, err := os.Stat(img.disk); err != nil {
+			if os.IsNotExist(err) {
+				size := img.diskSize
+				if size <= 0 {
+					size = 20 << 30
+				}
+				if err := CreateSparseDisk(img.disk, size); err != nil {
+					return nil, fmt.Errorf("creating install disk %s: %w", img.disk, err)
+				}
+			} else {
+				return nil, fmt.Errorf("install disk %s: %w", img.disk, err)
+			}
+		}
+		firmware, arch := img.firmware, img.arch
+		if firmware == "" {
+			probe, perr := ProbeISO(img.iso)
+			if perr != nil {
+				return nil, fmt.Errorf("probing iso image %q: %w", img.name, perr)
+			}
+			firmware = probe.Firmware
+			if arch == "" {
+				arch = probe.Arch
+			}
+			for _, w := range probe.Warnings {
+				fmt.Fprintf(m.log, "desktop: iso %q: %s\n", img.name, w)
+			}
+		} else if arch == "" {
+			if probe, perr := ProbeISO(img.iso); perr == nil {
+				arch = probe.Arch
+			}
+		}
+		hostArch := NormalizeArch(runtime.GOARCH)
+		effectiveArch := arch
+		if effectiveArch == "" || effectiveArch == "unknown" {
+			effectiveArch = hostArch
+		}
+		// Cross-arch is a hard refusal on a real hypervisor (an x86_64
+		// installer cannot run under the arm64 binary, and vice versa);
+		// import enforces the same rule. Test doubles are exempt so a
+		// capture backend can still record the spec on any host.
+		if arch != "" && arch != "unknown" && arch != hostArch &&
+			(m.backend.Name() == "qemu" || m.backend.Name() == "vfkit") {
+			return nil, fmt.Errorf("iso image %q is for %s but this host is %s (cross-architecture boot is not supported)", img.name, arch, hostArch)
+		}
+		launch.Raw = true
+		launch.HostVNC = true
+		launch.ISOPath = img.iso
+		launch.BootOrder = resolveBootOrder(spec.BootPhase, meta.Boot, img.disk)
+		// Persistent install target, attached directly — never cloned:
+		// the installer's writes are the point of the image.
+		launch.Disks = append(launch.Disks, Disk{Path: img.disk})
+		// No virtiofs config share and no identity cmdline for raw: an
+		// installer ISO has no warmbox guest agent to read either.
+		if firmware == "efi" {
+			launch.EFI = true
+			varsPath := filepath.Join(filepath.Dir(img.iso), "efi-vars.fd")
+			launch.EFIVars = varsPath
+			if m.backend.Name() == "qemu" {
+				pair, err := DiscoverQEMUFirmware(effectiveArch, QEMUMachineForArch(effectiveArch), img.secureBoot)
+				if err != nil {
+					return nil, fmt.Errorf("iso image %q: %w", img.name, err)
+				}
+				if err := SeedEFIVars(pair.Vars, varsPath); err != nil {
+					return nil, fmt.Errorf("iso image %q: seeding efi vars: %w", img.name, err)
+				}
+				launch.FirmwareCode = pair.Code
+				launch.FirmwareVars = varsPath
+				launch.SecureBoot = pair.Secure
+			}
+		}
+		if err := m.lockImage(imageName, id); err != nil {
+			return nil, err
+		}
+		lockedImage = imageName
 	case "efi":
 		if _, err := os.Stat(img.disk); err != nil {
 			return nil, fmt.Errorf("efi disk %s: %w", img.disk, err)
@@ -199,6 +349,24 @@ func (m *Manager) start(spec StartSpec) (*VM, error) {
 		}
 		launch.EFI = true
 		launch.EFIVars = varPath
+		if m.backend.Name() == "qemu" {
+			arch := img.arch
+			if arch == "" || arch == "unknown" {
+				arch = NormalizeArch(runtime.GOARCH)
+			}
+			pair, err := DiscoverQEMUFirmware(arch, QEMUMachineForArch(arch), img.secureBoot)
+			if err != nil {
+				return nil, fmt.Errorf("efi image %q: %w", img.name, err)
+			}
+			if img.vars == "" {
+				if err := SeedEFIVars(pair.Vars, varPath); err != nil {
+					return nil, fmt.Errorf("seeding efi vars: %w", err)
+				}
+			}
+			launch.FirmwareCode = pair.Code
+			launch.FirmwareVars = varPath
+			launch.SecureBoot = pair.Secure
+		}
 		launch.Disks = append(launch.Disks, Disk{Path: diskPath})
 		// EFI boot has no kernel cmdline, so hand the guest its identity over a
 		// virtiofs share instead: the image's warmbox-ready unit reads it and
@@ -226,8 +394,10 @@ func (m *Manager) start(spec StartSpec) (*VM, error) {
 	case "overlay":
 		// warmbox boots the kernel directly, so the guest gets its identity on
 		// the kernel cmdline and the rootfs is a shared read-only squashfs.
+		// quiet loglevel=3 keeps routine boot chatter out of the console
+		// log; panics are above loglevel 3 and stay visible.
 		launch.Kernel = img.kernel
-		launch.Cmdline = cmdline
+		launch.Cmdline = cmdline + " quiet loglevel=3"
 		launch.Initrd = img.initrd
 		launch.Disks = append(launch.Disks, Disk{Path: img.squash, ReadOnly: true})
 	default:
@@ -236,33 +406,39 @@ func (m *Manager) start(spec StartSpec) (*VM, error) {
 	if volumeImage != "" {
 		launch.Disks = append(launch.Disks, Disk{Path: volumeImage})
 	}
-	if m.cfg.ShareDir != "" && m.cfg.ShareTag != "" {
+	if img.kind != "iso" && m.cfg.ShareDir != "" && m.cfg.ShareTag != "" {
+		// iso images get no virtiofs share: there is no guest agent to
+		// mount one, and the installer must not see host directories.
 		launch.Shares = append(launch.Shares, Share{Dir: m.cfg.ShareDir, Tag: m.cfg.ShareTag})
 	}
 
 	inst, err := m.backend.Launch(launch)
 	if err != nil {
+		m.unlockImage(lockedImage, id)
 		return nil, err
 	}
 	cmd := inst.Cmd
 	if err := cmd.Start(); err != nil {
+		m.unlockImage(lockedImage, id)
 		return nil, fmt.Errorf("starting %s: %w", m.backend.Name(), err)
 	}
 
 	vm := &VM{
-		ID:       id,
-		State:    StateBooting,
-		Started:  time.Now(),
-		Volume:   volumeName,
-		Headless: meta.Headless,
-		forwards: inst.Forwards,
-		cmd:      cmd,
-		inst:     inst,
-		dir:      dir,
-		launch:   launch,
-		image:    imageName,
-		ready:    make(chan struct{}),
-		done:     make(chan struct{}),
+		ID:        id,
+		State:     StateBooting,
+		Started:   time.Now(),
+		Volume:    volumeName,
+		Headless:  meta.Headless,
+		Raw:       launch.Raw,
+		ImageKind: img.kind,
+		forwards:  inst.Forwards,
+		cmd:       cmd,
+		inst:      inst,
+		dir:       dir,
+		launch:    launch,
+		image:     imageName,
+		ready:     make(chan struct{}),
+		done:      make(chan struct{}),
 	}
 
 	m.mu.Lock()
@@ -272,6 +448,15 @@ func (m *Manager) start(spec StartSpec) (*VM, error) {
 	fmt.Fprintf(m.log, "desktop: booting vm %s via %s (pid %d)\n", id, m.backend.Name(), cmd.Process.Pid)
 
 	m.watch(id, vm)
+
+	if launch.Raw {
+		// A raw installer has no guest agent to report readiness: the
+		// hypervisor process running IS ready, and WaitReady callers
+		// (the API create path) must not sit timing out on an install
+		// that legitimately takes twenty minutes.
+		vm.markReady("")
+		fmt.Fprintf(m.log, "desktop: vm %s ready (raw iso boot, host vnc console)\n", id)
+	}
 
 	return vm, nil
 }
@@ -283,6 +468,9 @@ func (m *Manager) watch(id string, vm *VM) {
 		err := vm.cmd.Wait()
 		vm.setState(StateDead)
 		vm.markExited(err)
+		if vm.Raw {
+			m.unlockImage(vm.image, vm.ID)
+		}
 		if err != nil {
 			fmt.Fprintf(m.log, "desktop: vm %s exited: %v\n", id, err)
 		} else {
@@ -403,6 +591,9 @@ func (m *Manager) Destroy(id string) error {
 	}
 
 	m.killVM(vm)
+	if vm.Raw || vm.launch.Raw {
+		m.unlockImage(vm.image, vm.ID)
+	}
 	if m.onDestroy != nil {
 		m.onDestroy(vm)
 	}

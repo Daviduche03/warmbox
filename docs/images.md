@@ -28,6 +28,7 @@ warmbox image build                   # what can be built, and what is installed
 warmbox image build lxqt              # build one from a checkout
 warmbox image build --all             # every image the checkout can build
 warmbox image pull headless           # download the published one for this platform
+warmbox image import ~/os.iso --name os   # boot your own installer ISO (raw mode)
 warmbox image pack lxqt -o lxqt.tar.zst   # pack one to move it, + .sha256
 warmbox image list                    # local images, offline
 ```
@@ -39,6 +40,7 @@ An image lands in `~/.warmbox/images/<name>/`. It is one of two kinds, plus a
 |---|---|---|
 | Overlay | `vmlinux`, `rootfs.squashfs`, `initramfs-overlay` | One read-only rootfs shared by every VM |
 | EFI disk | `disk.raw` | Used by `omarchy` |
+| ISO | `install.iso`, `disk.raw` | Bring-your-own installer ISO, booted raw; see [iso-boot.md](iso-boot.md) |
 
 There is no built-in image. The daemon boots the image you name, and the
 daemon's `--image` decides what an unnamed create gets.

@@ -27,7 +27,10 @@ import (
 var packMembers = []string{
 	"disk.raw", "efi-vars.fd", "meta.json",
 	"vmlinux", "rootfs.squashfs", "initramfs-overlay",
-	"initramfs.zst", "initramfs-virt",
+	// initramfs.zst / initramfs-virt intentionally dropped: the daemon
+	// never boots them (only initramfs-overlay is resolved), so packing
+	// them only shipped dead weight. The guest build/agent stops
+	// extracting them in step (coordinated outside this file).
 	// volume-base.img is the sparse ext4 seed new volumes are cloned from. It
 	// travels with an image (~2 MB compressed) so a fresh install can create
 	// volumes without a second download.
@@ -36,6 +39,9 @@ var packMembers = []string{
 
 // isPackableImage reports whether dir holds a bootable image.
 func isPackableImage(dir string) bool {
+	if packExists(filepath.Join(dir, "install.iso")) {
+		return false // iso images are never redistributed (see Pack)
+	}
 	if packExists(filepath.Join(dir, "disk.raw")) {
 		return true
 	}
@@ -53,6 +59,9 @@ func packExists(p string) bool {
 // it defaults to imageDir/<name>.tar.zst.
 func Pack(imageDir, name, out string) (string, error) {
 	dir := filepath.Join(imageDir, name)
+	if kind, ok := imageKind(dir); ok && kind == "iso" {
+		return "", fmt.Errorf("image %q is an iso (installer) image: packing would redistribute a third-party ISO, which is refused", name)
+	}
 	if !isPackableImage(dir) {
 		return "", fmt.Errorf("image %q has no disk.raw or squashfs set at %s", name, dir)
 	}
@@ -142,7 +151,11 @@ func Pull(imageDir, name, src string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return extractTo(dir, zr)
+	if err := extractTo(dir, zr); err != nil {
+		return err
+	}
+	InvalidateImageCache(imageDir)
+	return nil
 }
 
 // extractTo expands a zstd'd tar stream into dir, writing a hole for every

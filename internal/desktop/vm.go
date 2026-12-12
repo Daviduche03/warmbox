@@ -45,6 +45,13 @@ type VM struct {
 	// Headless is true when the image this VM booted declares no screen (see
 	// ImageMeta.Headless): there is nothing behind /d/ to stream.
 	Headless bool
+	// Raw is true for an ISO installer boot: no guest agent, no memory
+	// checkpoint, console is the hypervisor's own VNC display. The API
+	// refuses checkpoint/hibernate/restore/volume operations on these.
+	Raw bool
+	// ImageKind is the resolved kind of the image this VM booted:
+	// "iso", "efi" or "overlay".
+	ImageKind string
 
 	// vncPass is the password Xvnc in this guest was started with. The guest
 	// generates it and reports it over the readiness callback; empty means the
@@ -264,6 +271,10 @@ func (v *VM) Target(guestPort int) string {
 	return net.JoinHostPort(v.GuestIP, strconv.Itoa(guestPort))
 }
 
+// isRaw reports whether this VM booted from an ISO image, from either
+// the recorded flag or the launch spec it booted with.
+func (v *VM) isRaw() bool { return v.Raw || v.launch.Raw }
+
 // Info is a serialisable snapshot of a VM (no locks, safe to copy).
 type Info struct {
 	ID      string    `json:"id"`
@@ -271,6 +282,10 @@ type Info struct {
 	GuestIP string    `json:"guest_ip,omitempty"`
 	Started time.Time `json:"started"`
 	Volume  string    `json:"volume,omitempty"`
+	// Raw marks an ISO installer boot (console is host VNC; no agent,
+	// no checkpoints). ImageKind is the resolved image kind.
+	Raw       bool   `json:"raw,omitempty"`
+	ImageKind string `json:"image_kind,omitempty"`
 	// Workspace tags the leasing workspace; empty means unleased pool capacity.
 	Workspace string `json:"workspace,omitempty"`
 	// Headless reports an image with no screen: there is no /d/ to open.
@@ -288,6 +303,17 @@ type Info struct {
 func (v *VM) Info() Info {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	kind := v.ImageKind
+	if kind == "" {
+		switch {
+		case v.isRaw():
+			kind = "iso"
+		case v.launch.EFI:
+			kind = "efi"
+		case v.launch.Kernel != "":
+			kind = "overlay"
+		}
+	}
 	return Info{
 		ID:        v.ID,
 		State:     v.State,
@@ -296,5 +322,7 @@ func (v *VM) Info() Info {
 		Volume:    v.Volume,
 		Workspace: v.Workspace,
 		Headless:  v.Headless,
+		Raw:       v.isRaw(),
+		ImageKind: kind,
 	}
 }

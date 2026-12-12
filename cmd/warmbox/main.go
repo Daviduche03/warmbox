@@ -31,7 +31,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	_ "github.com/rclone/rclone/backend/all"
+	_ "github.com/rclone/rclone/backend/local"
+	_ "github.com/rclone/rclone/backend/s3"
 	rfs "github.com/rclone/rclone/fs"
 
 	"warmbox/internal/api"
@@ -219,6 +220,10 @@ Usage:
                             Expand an image into the images directory; with no
                             source, the published image for this platform
   warmbox image list        List the local images (offline)
+  warmbox image import <file|url> --name NAME
+                            Import an installer ISO as a bootable image
+                            (--disk-size 20G, --firmware auto|efi|bios,
+                            --sha256 HEX)
   warmbox list              List desktops
   warmbox destroy <id>      Destroy a desktop
   warmbox extend <id> --ttl <seconds>
@@ -1172,7 +1177,10 @@ func cmdDaemon(args []string) {
 	})
 	apiSrv.SetUpdater(updater)
 	updater.Start(ctx)
-	srv := &http.Server{Addr: cfg.APIAddr, Handler: apiSrv.Handler()}
+	// ReadHeaderTimeout and IdleTimeout only; a WriteTimeout or ReadTimeout
+	// would kill the WebSocket/SSE streams and the long agent waits.
+	srv := &http.Server{Addr: cfg.APIAddr, Handler: apiSrv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 	go func() {
 		fmt.Fprintf(os.Stderr, "warmbox: listening on %s (pool=%d)\n", cfg.APIAddr, cfg.PoolSize)
 		var err error
@@ -1190,7 +1198,7 @@ func cmdDaemon(args []string) {
 	// Guests dial the gateway address, never loopback, so their readiness
 	// callbacks get a separate listener that serves nothing else. Keeping the
 	// dashboard on --addr means it is not reachable from the network.
-	guestSrv := serveGuestCallbacks(apiSrv, cfg)
+	guestSrv := serveGuestCallbacks(ctx, apiSrv, cfg)
 
 	<-ctx.Done()
 	fmt.Fprintln(os.Stderr, "warmbox: shutting down")
@@ -1205,16 +1213,20 @@ func cmdDaemon(args []string) {
 
 // serveGuestCallbacks listens for guest readiness callbacks on the gateway
 // address guests are told to dial. The vmnet interface may not exist until the
-// first VM boots, so it retries instead of failing startup. Returns the server
+// first VM boots, so it retries instead of failing startup, backing off from
+// 250ms (the interface can appear at any moment during that first boot) to a
+// steady 30s, and stops retrying when ctx is cancelled. Returns the server
 // (nil when no separate listener is needed) for shutdown.
-func serveGuestCallbacks(apiSrv *api.Server, cfg *desktop.Config) *http.Server {
+func serveGuestCallbacks(ctx context.Context, apiSrv *api.Server, cfg *desktop.Config) *http.Server {
 	addr := guestListenAddr(cfg)
 	if addr == "" {
 		return nil
 	}
-	srv := &http.Server{Handler: apiSrv.GuestHandler()}
+	srv := &http.Server{Handler: apiSrv.GuestHandler(),
+		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 	go func() {
 		warned := false
+		backoff := 250 * time.Millisecond
 		for {
 			ln, err := net.Listen("tcp", addr)
 			if err == nil {
@@ -1228,7 +1240,15 @@ func serveGuestCallbacks(apiSrv *api.Server, cfg *desktop.Config) *http.Server {
 				fmt.Fprintf(os.Stderr, "warmbox: waiting for %s before guests can report ready (%v)\n", addr, err)
 				warned = true
 			}
-			time.Sleep(2 * time.Second)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			backoff *= 2
+			if backoff > 30*time.Second {
+				backoff = 30 * time.Second
+			}
 		}
 	}()
 	return srv
@@ -2311,7 +2331,7 @@ func cmdProcesses(args []string) {
 // cmdImage packs/pulls guest images and lists them offline.
 func cmdImage(args []string) {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "Usage: warmbox image <build|pack|pull|list>")
+		fmt.Fprintln(os.Stderr, "Usage: warmbox image <build|pack|pull|list|import>")
 		os.Exit(1)
 	}
 	cfg := desktop.DefaultConfig()
@@ -2386,8 +2406,10 @@ func cmdImage(args []string) {
 			fatal("Error: %v", err)
 		}
 		fmt.Fprintf(os.Stderr, "pulled %s into %s\n", name, filepath.Join(cfg.ImageDir, name))
+	case "import":
+		cmdImageImport(args[1:])
 	default:
-		fatal("unknown image command %q (build|pack|pull|list)", args[0])
+		fatal("unknown image command %q (build|pack|pull|list|import)", args[0])
 	}
 }
 

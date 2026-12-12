@@ -55,6 +55,17 @@ type LaunchSpec struct {
 	// path; a fresh store is created when the file is missing.
 	EFI     bool
 	EFIVars string
+	// Raw boots an installer ISO (ISOPath) from a CD drive with the
+	// install disk as the first hard disk; there is no kernel cmdline
+	// and no guest agent to wait for. HostVNC streams the hypervisor's
+	// own VNC display (the installer screen) on forwards[5900].
+	Raw          bool
+	ISOPath      string // CD image to attach read-only (raw only)
+	FirmwareCode string // QEMU pflash CODE (read-only); set for EFI raw/efi boots
+	FirmwareVars string // QEMU pflash VARS template copy (writable, persistent)
+	SecureBoot   bool   // secure firmware pair: SMM on q35 (QEMU)
+	BootOrder    string // QEMU -boot order value ("c" disk, "d" CD); raw only
+	HostVNC      bool   // serve the hypervisor display over VNC instead of -display none
 	// Display, when non-empty ("1440x900"), attaches a virtio-gpu device so a
 	// Wayland compositor in the guest has an output to render to. Input adds
 	// virtio keyboard and pointing devices.
@@ -65,10 +76,10 @@ type LaunchSpec struct {
 	// QEMU starts paused until the state arrives, then resumes on its own.
 	// Only the qemu backend honours it.
 	Incoming string
-	Disks   []Disk
-	Shares  []Share
-	Console string // serial console log path
-	PidFile string
+	Disks    []Disk
+	Shares   []Share
+	Console  string // serial console log path
+	PidFile  string
 	// ControlDir, when non-empty, is a per-VM directory where the backend may
 	// open its control channel (pause/resume). Backends that need no channel
 	// ignore it.
@@ -139,6 +150,16 @@ func (b *vfkitBackend) Capabilities() Caps {
 }
 
 func (b *vfkitBackend) Launch(spec LaunchSpec) (*Instance, error) {
+	// macOS honesty: vfkit has no BIOS, so a BIOS ISO cannot boot here at
+	// all, and even an EFI ISO is only a stub — the usb-mass-storage
+	// attach below depends on Virtualization.framework enumerating the
+	// device as bootable, which is unproven. The browser console is
+	// likewise unsupported on vfkit for raw boots: there is no
+	// framebuffer stream to serve (the GUI window is the only display),
+	// so phase 1 does not claim vfkit ISO boot works end to end.
+	if spec.ISOPath != "" && !spec.EFI {
+		return nil, fmt.Errorf("BIOS ISO boot is not supported on the vfkit backend (macOS has no BIOS): %s needs EFI firmware; use the qemu backend or an EFI image", spec.ISOPath)
+	}
 	bin := b.path
 	if bin == "" {
 		bin = "vfkit"
@@ -160,7 +181,15 @@ func (b *vfkitBackend) Launch(spec LaunchSpec) (*Instance, error) {
 		"--device", "virtio-serial,logFilePath="+spec.Console,
 		"--device", "virtio-net,nat",
 		"--device", "virtio-rng",
+		// Balloon device only; no inflation wiring on vfkit (TODO: vfkit
+		// exposes no balloon control this backend can drive).
+		"--device", "virtio-balloon",
 	)
+	if spec.ISOPath != "" {
+		// Stub attach (see the honesty note above): read-only USB mass
+		// storage carrying the installer image.
+		args = append(args, "--device", "usb-mass-storage,path="+spec.ISOPath+",readonly")
+	}
 	if spec.Display != "" {
 		w, h, err := parseDisplay(spec.Display)
 		if err != nil {
@@ -300,9 +329,16 @@ func QEMUSystemBinary() string {
 }
 
 func (b *qemuBackend) Launch(spec LaunchSpec) (*Instance, error) {
-	if spec.EFI {
-		return nil, fmt.Errorf("efi boot is not supported on the qemu backend yet (needs OVMF)")
+	// Firmware boot is a pflash pair, never a kernel: an EFI spec without
+	// CODE/VARS would boot nothing, so refuse it here with the reason
+	// instead of letting QEMU guess a default firmware.
+	firmwareBoot := spec.EFI || spec.Raw || spec.ISOPath != "" || spec.FirmwareCode != ""
+	if spec.EFI && (spec.FirmwareCode == "" || spec.FirmwareVars == "") {
+		return nil, fmt.Errorf("efi boot on the qemu backend needs firmware CODE and VARS pflash files (OVMF not found: install OVMF/AAVMF or set WARMBOX_OVMF_CODE/WARMBOX_OVMF_VARS)")
 	}
+	// Raw boots stream the hypervisor display itself (the installer
+	// screen), so 5900 maps to the host VNC port, not a guest service.
+	hostVNC := spec.HostVNC || spec.Raw
 	bin := b.path
 	if bin == "" {
 		bin = QEMUSystemBinary()
@@ -338,8 +374,37 @@ func (b *qemuBackend) Launch(spec LaunchSpec) (*Instance, error) {
 		// QEMU refuses. `max` is the "everything this build can emulate" model.
 		cpu = "max"
 	}
+	machineArg := machine + ",accel=" + accel
+	if machine == "q35" {
+		// hpet=off only: never disable sata/usb/i8042 here — an ISO
+		// installer needs the PS/2 keyboard and SATA CD to boot.
+		machineArg += ",hpet=off"
+		if spec.SecureBoot {
+			// Secure-boot OVMF requires SMM; plain firmware must not get it.
+			machineArg += ",smm=on"
+		}
+		// mem-merge=on (KSM dedup) was considered and REJECTED here: QEMU
+		// exits fatally at startup ("Memory merging is not supported on
+		// this host") when the host lacks KSM — verified on macOS/hvf, and
+		// a Linux host with KSM disabled would fare no better. A speculative
+		// 5-25% RSS saving must never hard-break every boot. Revisit only
+		// behind a runtime probe of host support.
+	}
+	// User-mode networking is a security invariant (see the -netdev
+	// comment below): hostfwd list is built exactly once, here. In raw /
+	// host-VNC mode there is deliberately no guest :5900 forward — 5900
+	// is the host QEMU VNC display.
+	hostfwds := ""
+	if !hostVNC {
+		hostfwds += fmt.Sprintf(",hostfwd=tcp:127.0.0.1:%d-:5900", vncPort)
+	}
+	hostfwds += fmt.Sprintf(",hostfwd=tcp:127.0.0.1:%d-:7077,hostfwd=tcp:127.0.0.1:%d-:22", agentPort, sshPort)
+	displayArg := "none"
+	if hostVNC {
+		displayArg = fmt.Sprintf("vnc=127.0.0.1:%d", vncPort)
+	}
 	args := []string{
-		"-machine", machine + ",accel=" + accel,
+		"-machine", machineArg,
 		"-cpu", cpu,
 		"-smp", fmt.Sprint(spec.CPUs),
 		"-m", fmt.Sprint(spec.MemMiB),
@@ -350,11 +415,10 @@ func (b *qemuBackend) Launch(spec LaunchSpec) (*Instance, error) {
 		// default display backend — GTK — which on a headless server cannot
 		// open a display, prints "gtk initialization failed" and exits 1 before
 		// the kernel is even loaded. -nodefaults does not cover this: it disables
-		// default devices, not the display backend.
-		"-display", "none",
-		"-kernel", spec.Kernel,
-		"-initrd", spec.Initrd,
-		"-append", "console=ttyS0 " + spec.Cmdline,
+		// default devices, not the display backend. The one exception is
+		// host-VNC (raw installer) mode, where the hypervisor display IS
+		// the console and is served over loopback VNC instead.
+		"-display", displayArg,
 		"-serial", "file:" + spec.Console,
 		// The guest logs to /dev/hvc0, which is a virtio-*console* — not a
 		// virtio-serial port. `virtserialport` would hand the guest
@@ -365,6 +429,8 @@ func (b *qemuBackend) Launch(spec LaunchSpec) (*Instance, error) {
 		"-chardev", "file,id=vserchar0,path=" + spec.Console + ",append=on",
 		"-device", "virtconsole,chardev=vserchar0,name=warmbox",
 		"-device", "virtio-rng-pci",
+		// Balloon device only (inflation is a TODO behind SetBalloon).
+		"-device", "virtio-balloon-pci",
 		// User-mode networking is a security invariant, not just a convenience.
 		// A tap/vhost-net backend hands guest TX descriptors — including their
 		// checksum metadata — to the host kernel's IP stack. That is the path
@@ -373,12 +439,62 @@ func (b *qemuBackend) Launch(spec LaunchSpec) (*Instance, error) {
 		// userspace and re-originates packets as ordinary host sockets, so no
 		// guest-controlled checksum_start ever reaches the host kernel. Do not
 		// swap this for tap/vhost-net while that bug is unpatched.
-		"-netdev", fmt.Sprintf("user,id=n0,hostfwd=tcp:127.0.0.1:%d-:5900,hostfwd=tcp:127.0.0.1:%d-:7077,hostfwd=tcp:127.0.0.1:%d-:22", vncPort, agentPort, sshPort),
+		"-netdev", "user,id=n0" + hostfwds,
 		"-device", "virtio-net-pci,netdev=n0",
+	}
+	// Kernel boot is the overlay path only. Firmware/raw boots get their
+	// kernel from the ISO/disk, so -kernel/-initrd/-append are omitted
+	// entirely (an empty -kernel "" is a QEMU error, not a no-op).
+	if !firmwareBoot && spec.Kernel != "" {
+		args = append(args, "-kernel", spec.Kernel)
+		if spec.Initrd != "" {
+			args = append(args, "-initrd", spec.Initrd)
+		}
+		args = append(args, "-append", "console=ttyS0 "+spec.Cmdline)
+	}
+	if spec.FirmwareCode != "" {
+		// CODE is read-only and shared; VARS is the per-image writable
+		// copy seeded by the manager. Order matters: unit 0 is CODE.
+		args = append(args,
+			"-drive", "if=pflash,format=raw,readonly=on,file="+spec.FirmwareCode,
+			"-drive", "if=pflash,format=raw,file="+spec.FirmwareVars,
+		)
+	}
+	if spec.BootOrder != "" {
+		args = append(args, "-boot", "order="+spec.BootOrder)
+	}
+	if hostVNC {
+		if machine == "virt" {
+			args = append(args, "-device", "virtio-gpu-pci")
+		} else {
+			args = append(args, "-vga", "std")
+		}
+		args = append(args,
+			"-device", "qemu-xhci",
+			"-device", "usb-kbd",
+			"-device", "usb-tablet",
+		)
+	}
+	if spec.ISOPath != "" {
+		args = append(args, "-drive", "file="+spec.ISOPath+",if=none,id=cd0,format=raw,readonly=on,media=cdrom,cache=writeback")
+		if machine == "virt" {
+			// virt has no IDE bus worth naming; the installer CD rides
+			// USB storage on the xhci controller added above (host-VNC
+			// mode also adds it; raw always implies host-VNC here).
+			if !hostVNC {
+				args = append(args, "-device", "qemu-xhci")
+			}
+			args = append(args, "-device", "usb-storage,drive=cd0")
+		} else {
+			// q35: IDE CD is what SeaBIOS and most installers expect.
+			args = append(args, "-device", "ide-cd,drive=cd0")
+		}
 	}
 	for i, d := range spec.Disks {
 		id := fmt.Sprintf("d%d", i)
-		drive := "file=" + d.Path + ",if=none,id=" + id + ",format=raw"
+		// cache=writeback is QEMU's default and stays explicit: never
+		// cache=none/directsync for guest disks (see the header rules).
+		drive := "file=" + d.Path + ",if=none,id=" + id + ",format=raw,cache=writeback"
 		if d.ReadOnly {
 			drive += ",readonly=on"
 		}
@@ -422,6 +538,19 @@ func (b *qemuBackend) Launch(spec LaunchSpec) (*Instance, error) {
 // QEMU process, so this buys CPU back, not RAM.
 func (b *qemuBackend) Pause(inst *Instance) error  { return qmpExec(inst, "stop") }
 func (b *qemuBackend) Resume(inst *Instance) error { return qmpExec(inst, "cont") }
+
+// SetBalloon sets the guest's target balloon size in bytes over QMP.
+// The device is attached on every QEMU boot; inflation policy (when
+// the manager decides to reclaim RAM) is not wired yet — TODO(manager):
+// call this from the pool/hibernate paths once a policy exists. Kept
+// here because the QMP plumbing is exactly the existing qmpCommand.
+func SetBalloon(inst *Instance, targetBytes int64) error {
+	if targetBytes < 0 {
+		return fmt.Errorf("balloon target must not be negative")
+	}
+	_, err := qmpCommand(inst, "balloon", map[string]any{"value": targetBytes})
+	return err
+}
 
 // qmpExec runs a single QMP command against a VM's monitor socket and reports
 // the monitor's error, if any.
