@@ -538,12 +538,14 @@ else
             ($bin >"$lg" 2>&1 &)
         fi
     done
-    # Wait (bounded, ~2s worst case) for xfconfd to answer with backdrop
-    # paths instead of a fixed sleep, then re-apply the wallpaper (covers
-    # the case where the autostart script ran before xfdesktop registered
-    # its xfconf backdrop paths).
+    # Wallpaper: decorative, so it does not gate readiness. Waiting for
+    # xfconfd to answer with backdrop paths used to cost ~2s on every GUI
+    # boot (measured: everything streamable at 1.2s, ready at 3.6s), because
+    # the loop ran to its cap before the callback could fire. Do it in the
+    # background instead; it logs when done, so the console still shows it.
+    (
     i=0
-    while [ $i -lt 20 ]; do
+    while [ $i -lt 40 ]; do
         [ -n "$(xfconf-query -c xfce4-desktop -l 2>/dev/null)" ] && break
         sleep 0.1
         i=$((i+1))
@@ -551,6 +553,8 @@ else
     if [ -f /usr/share/backgrounds/warmbox-win11.png ]; then
         /usr/local/bin/warmbox-wallpaper.sh 2>/dev/null || true
     fi
+    log "wallpaper applied"
+    ) &
     fi
 
     log "xfce procs: $(ps -o comm= 2>/dev/null | grep -E 'xfwm4|xfce4-panel|xfdesktop|xfsettingsd|xfconfd' | tr '\n' ' ')"

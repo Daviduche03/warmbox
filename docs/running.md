@@ -99,7 +99,8 @@ tunnel.
 
 The daemon keeps a pool of VMs that are already booted, so a new desktop does
 not wait for a boot. Anything that is not the default, such as a different
-image, a custom size or a volume, cold-boots in a few seconds.
+image, a custom size or a volume, cold-boots in about a second (headless) —
+see [Boot time](#boot-time) for measured numbers and how to read them.
 
 Ready VMs hold RAM even when nobody is creating anything. The pool drains itself
 after 15 minutes without a lease, and the next create pays a cold boot.
@@ -108,6 +109,72 @@ after 15 minutes without a lease, and the next create pays a cold boot.
 |---|---|
 | `--pool-idle-timeout 30m` | Drain after 30 minutes |
 | `--pool-idle-timeout 0` | Keep the pool ready forever |
+
+## Boot time
+
+Create → ready, measured on an M1 Mac with vfkit (Apple Virtualization),
+daemon at `--pool 0`, host load 10–28:
+
+| Boot | Time |
+|---|---|
+| headless, ephemeral | 0.85, 1.09, 1.10, 1.37, 1.83 s |
+| headless, volume, clean | 0.76 s |
+| headless, volume, first boot | 9.8 s (`e2fsck` + `resize2fs` on the new disk) |
+| headless, volume, after an unclean stop | 3.3 s (same `e2fsck`, correctly) |
+| desktop (xfce), ephemeral | 1.38, 1.43, 1.51, 1.74, 1.95, 2.57 s |
+
+The guest's own console log is a timeline, because every line carries guest
+uptime. A headless boot looks like this:
+
+```
+[      0.14] [warmbox] dhcp started in background (pid 447)
+[      0.14] [warmbox] warmbox-agent started
+[      0.14] [warmbox] dropbear started (key-only, port 22)
+[      0.14] [warmbox] ready callback armed in background (headless)
+[      0.59] [warmbox] id=... iface=eth0 ip=192.168.64.12
+[      0.59] [warmbox] READY: port 7077 listening
+[      0.68] [warmbox] reported ready to 192.168.64.1:7070
+```
+
+A desktop pays for what a headless guest does not: Xvnc, the dbus session
+bus, `startxfce4` and the voxl encoder. In a measured boot those are all up
+and streamable at **1.0 s** guest uptime:
+
+```
+[      0.13] [warmbox] dhcp started in background (pid 466)
+[      0.50] [warmbox] dbus system bus up
+[      0.83] [warmbox] Xvnc running (pid 504)
+[      0.85] [warmbox] xfce4-session pid 538
+[      0.96] [warmbox] voxl streaming on :6901 (H.264 over WebCodecs)
+[      1.01] [warmbox] READY: port 6901 listening
+[      3.37] [warmbox] wallpaper applied
+```
+
+The wallpaper is deliberately applied *after* the ready report: waiting for
+xfconfd to publish backdrop paths used to add ~2.3 s to every desktop boot
+and gated `create` on a decoration. The console still logs when it lands, so
+if a stream's first frame shows the fallback backdrop that is this, not a
+failure.
+
+The daemon splits its own side on first readiness too:
+
+```
+desktop: vm <id> booted (launch=3ms ready=847ms)
+```
+
+`launch` is daemon work (image resolve, per-kind prep, spawning the
+hypervisor); `ready` is hypervisor init plus guest boot. On this Mac `launch`
+is single-digit milliseconds even under load — if it ever is not, the host is
+the problem, not the guest.
+
+The first create after a new image is unpacked is slower — 9.9 s for the
+desktop image here — because the squashfs has to come in from disk the
+first time. After that the host page cache serves it.
+
+Numbers depend on the host: software emulation (no hardware virtualization)
+boots in tens of seconds, and a busy host stretches the tail (one 3.15 s
+outlier here at load 28). Reprovisioning on other hardware should be
+measured, not assumed.
 
 ## Pause, resume and destroy
 
