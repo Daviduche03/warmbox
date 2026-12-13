@@ -164,7 +164,14 @@ docker run --rm \
         # builds; an explicit "-processors 0" is rejected by some versions):
         # build time is acceptable here and the on-disk format (what the
         # kernel decompresses at boot) is identical — only encoder settings
-        # differ.
+        # differ. Measured (host zstd, binary payloads): at the default
+        # 128K block size level 19 is ~15% smaller than level 3 with no
+        # measurable decompression penalty — the block-capped window is
+        # what costs time at high levels, and 128K caps it — while whole-
+        # file compression does show a level-19 penalty. Do not lower the
+        # level for boot speed; do not raise the block size either (1M
+        # blocks buy ~8% size but make every first-touch of a file
+        # decompress up to 1MB). Re-measure before revisiting either.
         mksquashfs /rootfs "$D/rootfs.squashfs" \
             -comp zstd -Xcompression-level 19 \
             -noappend -all-root -no-progress -quiet
@@ -188,7 +195,11 @@ docker run --rm \
 
         # Add the modules the base boot needs that the stock initramfs lacks.
         # Missing ones are built into the kernel, so skip rather than fail.
-        for m in overlay squashfs ext4 jbd2 mbcache crc16; do
+        # virtio_blk is normally already in the stock tree; copying it anyway
+        # keeps this list self-contained for the prune below. virtio_pci —
+        # the other module overlay-init modprobes — is built in
+        # (modules.builtin), so it needs no .ko at all.
+        for m in virtio_blk overlay squashfs ext4 jbd2 mbcache crc16; do
             src=$(find /rootfs/lib/modules -name "$m.ko.gz" | head -1)
             [ -n "$src" ] || { echo "note: module $m not found (built-in?)" >&2; continue; }
             rel=".${src#/rootfs}"
@@ -198,7 +209,70 @@ docker run --rm \
 
         # busybox modprobe does not read gzipped modules; store plain .ko.
         find lib/modules -name "*.ko.gz" -exec gunzip -f {} \;
+
+        # Prune the stock tree to what overlay-init loads before switch_root:
+        # virtio_blk (the squashfs device) plus squashfs/overlay/ext4 and
+        # ext4 dependencies. The closure is seeded with all seven names
+        # (verified against modules.dep: ext4 -> crc16+mbcache+jbd2, the
+        # rest have no deps) and then walked over modules.dep anyway, so a
+        # future kernel that gains a dependency is kept rather than dropped.
+        # Everything else the stock initramfs carries (SCSI/USB/NVMe/DRM/…
+        # — measured 169 of 176 modules, ~15MB uncompressed) is loaded only
+        # after switch_root, from the squashfs copy that the Dockerfile
+        # prune already keeps; shipping it here too only slowed the kernel
+        # initramfs decompress on every boot. This seed set is the pre-root
+        # subset of the Dockerfile KEEP list — keep the two in sync.
+        moddir="lib/modules/$krel"
+        keeping=$(mktemp); newdeps=$(mktemp); union=$(mktemp); allmod=$(mktemp)
+        for m in virtio_blk overlay squashfs ext4 jbd2 mbcache crc16; do
+            f=$(find "$moddir" -name "$m.ko" | head -1)
+            # modules.dep keys are relative to the module dir; keep the
+            # seeds in the same form so the closure walk and the delete
+            # loop below compare like with like (as in the Dockerfile).
+            [ -n "$f" ] && printf "%s\n" "$f" | sed "s#^$moddir/##" >> "$keeping"
+        done
+        [ -s "$keeping" ] || { echo "ERROR: no pre-root modules found under $moddir" >&2; exit 1; }
+        sort -u "$keeping" > "$keeping.u" && mv "$keeping.u" "$keeping"
+        iter=0
+        while [ $iter -lt 32 ]; do
+            iter=$((iter+1)); : > "$newdeps"
+            while IFS= read -r K; do
+                grep "^$K:" "$moddir/modules.dep" 2>/dev/null | head -1 | sed "s/^[^:]*: *//" | tr " " "\n"
+            done < "$keeping" | grep -v "^$" | sort -u > "$newdeps" || true
+            sort -u "$keeping" "$newdeps" > "$union"
+            cmp -s "$keeping" "$union" && break
+            mv "$union" "$keeping"
+        done
+        find "$moddir/kernel" -type f -name "*.ko" > "$allmod"
+        while IFS= read -r F; do
+            rel=$(printf "%s\n" "$F" | sed "s#^$moddir/##")
+            grep -qxF "$rel" "$keeping" || rm -f "$F"
+        done < "$allmod"
+        # Fail the build here rather than ship an initrd that cannot mount
+        # its root: every seed must have survived the prune.
+        for m in virtio_blk overlay squashfs ext4 jbd2 mbcache crc16; do
+            find "$moddir" -name "$m.ko" | grep -q . || { echo "ERROR: pruned pre-root module $m" >&2; exit 1; }
+        done
         depmod -b /initrd "$krel" >/dev/null 2>&1 || true
+
+        # Drop the stock tree binaries that busybox replaces, and their libraries.
+        # overlay-init resolves modprobe to the busybox applet (bin/ is
+        # first on the PATH it sets and bin/modprobe -> busybox), so the real kmod
+        # binary is never run — yet it alone dragged in libcrypto (4.5MB
+        # uncompressed, the single largest file in the initramfs) plus
+        # libzstd/liblzma/libz. apk, nlplug-findfs (the mkinitfs findfs
+        # helper; overlay-init mounts /dev/vda and /dev/vdb directly) and
+        # the cryptsetup/devmapper chain behind nlplug-findfs are likewise
+        # never called before switch_root. Verified by NEEDED closure:
+        # busybox needs only musl, and the e2fs trio copied below needs
+        # none of these either. (This whole block is a single-quoted
+        # string for the container shell: no apostrophes in comments.)
+        rm -f bin/kmod sbin/modprobe sbin/apk sbin/nlplug-findfs
+        rm -f usr/lib/libkmod.so* usr/lib/libcrypto.so* usr/lib/libssl.so*
+        rm -f usr/lib/libcryptsetup.so* usr/lib/libdevmapper.so*
+        rm -f usr/lib/libjson-c.so* usr/lib/libapk.so*
+        rm -f usr/lib/libzstd.so* usr/lib/liblzma.so* usr/lib/libz.so*
+        rm -rf etc/apk lib/mdev media .modloop
 
         # e2fs tools so the boot initramfs can fsck and grow a volume before it
         # is mounted (no host-side resize needed).
@@ -207,19 +281,49 @@ docker run --rm \
             mkdir -p "/initrd$(dirname "$bin")"
             cp "$bin" "/initrd$bin"
             ldd "$bin" | grep -oE "/[^ ]+\.so[^ ]*" | while read -r lib; do
-                mkdir -p "/initrd$(dirname "$lib")"
-                cp "$lib" "/initrd$lib" 2>/dev/null || true
+                dest="/initrd$lib"
+                # The stock tree may already carry this library, often as
+                # a symlink (libblkid.so.1 -> libblkid.so.1.1.0). Copying
+                # over it dereferences the link and stores the target
+                # twice (measured: ~330KB of duplicates); skip it, and
+                # preserve symlinks for libraries copied fresh.
+                if [ -e "$dest" ] || [ -L "$dest" ]; then
+                    continue
+                fi
+                mkdir -p "$(dirname "$dest")"
+                if [ -L "$lib" ]; then
+                    ln -s "$(readlink "$lib")" "$dest"
+                else
+                    cp "$lib" "$dest" 2>/dev/null || true
+                fi
             done
         done
 
         cp /guest/overlay-init init
         chmod +x init
-        for a in sh mount mkdir modprobe sleep switch_root find; do
+        # cat and awk are on this list because overlay-init calls them
+        # (the /proc/cmdline scan, the dumpe2fs size check) but the stock
+        # tree shipped no links for them — busybox has the applets, the
+        # symlinks were simply missing, so those calls silently failed.
+        for a in sh mount mkdir modprobe sleep switch_root find cat awk; do
             [ -e "bin/$a" ] || ln -sf busybox "bin/$a"
         done
         [ -e bin/sh ] || ln -sf busybox bin/sh
 
         find . | cpio -o -H newc --quiet | zstd -19 -T0 -f --quiet -o "$D/initramfs-overlay"
+
+        # Post-build assertion: the squashfs on disk must contain the /init we
+        # just staged. mksquashfs has silently left a previous rootfs.squashfs
+        # in place when the target already existed, which then boots a stale
+        # guest (this cost a whole debugging session: wave-2 init with broken
+        # DHCP kept booting after wave-3 fixed it). Fail the build instead.
+        want=$(md5sum /guest/init | cut -d" " -f1)
+        got=$(unsquashfs -cat "$D/rootfs.squashfs" init 2>/dev/null | md5sum | cut -d" " -f1)
+        [ "$want" = "$got" ] || {
+            echo "ERROR: $D/rootfs.squashfs does not contain the current init" >&2
+            echo "       (expected $want, got $got)" >&2
+            exit 1
+        }
     '
 rm -f "$tmptar"
 

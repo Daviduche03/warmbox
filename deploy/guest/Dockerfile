@@ -321,9 +321,16 @@ RUN set -eux; \
 # (e.g. virtio_pci) are no-ops, every seeded file is asserted present after
 # pruning, and depmod regenerates the index against the pruned tree — a
 # mistake fails the build here instead of shipping a VM with no NIC.
-# Keep this list in sync with the modprobe calls in /init and overlay-init.
+# Keep this list in sync with the modprobe calls in /init and overlay-init,
+# and with the pre-root seed set build.sh prunes the overlay initramfs to
+# (virtio_blk/squashfs/overlay/ext4 + ext4's deps; virtio_pci is built in).
 RUN set -eu; \
-    KEEP="overlay squashfs ext4 jbd2 mbcache crc16 virtio_blk virtio_net virtio-rng virtio-gpu drm virtio_input evdev tun fuse virtiofs virtio_pci"; \
+    # af_packet: CONFIG_PACKET=m on the 6.12.121 Alpine virt kernel (it was
+    # built in on 6.12.112). busybox udhcpc opens an AF_PACKET socket, so if
+    # this module is pruned away DHCP fails with
+    # "socket(AF_PACKET,2,8): Address family not supported by protocol" and
+    # the guest never gets an address. Keep it and load it before udhcpc.
+    KEEP="overlay squashfs ext4 jbd2 mbcache crc16 af_packet virtio_blk virtio_net virtio-rng virtio-gpu drm virtio_input evdev tun fuse virtiofs virtio_pci"; \
     for kdir in /lib/modules/*/; do \
         krel=$(basename "$kdir"); \
         moddir="/lib/modules/$krel"; \

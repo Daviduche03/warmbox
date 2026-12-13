@@ -20,7 +20,45 @@ export LANG=C.UTF-8
 # Disable the sandbox so Epiphany and other WebKit apps can actually start.
 export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
 
-log() { echo "[warmbox] $*" > /dev/hvc0; }
+# Every log line is prefixed with guest uptime (seconds since boot, from
+# /proc/uptime), so the console stream doubles as a boot-phase timeline:
+# e.g. "[     1.234] [warmbox] dhcp started in background ...". Builtins
+# only (read + printf): no fork per line, and no applet dependency — the
+# overlay initrd beside this one has no cut/awk links at all. /proc is
+# mounted below before the first log call.
+log() {
+    # [ -r ] first: see the note in overlay-init — a failed redirection is
+    # reported by the shell, not by read, so it cannot be silenced inline.
+    if [ -r /proc/uptime ]; then read _up _rest < /proc/uptime; else _up=0.000; fi
+    printf '[%10s] [warmbox] %s\n' "${_up:-0.000}" "$*" > /dev/hvc0
+}
+
+# Readiness callback to the host daemon (see the ready section below for
+# why it retries). Shared by the background headless loop and the
+# sequential desktop path so both run identical semantics: proxy env
+# stripped (busybox wget ignores no_proxy), 30 tries at 0.25s, the same
+# log lines. Returns 0 when delivered (or a no-op without VM_ID/
+# HOST_ADDR), 1 when all tries failed. $1 is the guest IP to report.
+report_ready() {
+    [ -n "$VM_ID" ] && [ -n "$HOST_ADDR" ] || return 0
+    _url="http://${HOST_ADDR}:${API_PORT}/internal/ready?id=${VM_ID}&ip=$1"
+    [ -z "$VNCPASS" ] || _url="${_url}&vncpass=${VNCPASS}"
+    _tries=0
+    while :; do
+        if env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                -u all_proxy -u ALL_PROXY -u no_proxy -u NO_PROXY \
+                wget -q -O /dev/null "$_url"; then
+            log "reported ready to ${HOST_ADDR}:${API_PORT}"
+            return 0
+        fi
+        _tries=$((_tries + 1))
+        if [ "$_tries" -ge 30 ]; then
+            log "WARN: readiness callback failed after $_tries attempts"
+            return 1
+        fi
+        sleep 0.25
+    done
+}
 
 # --- mounts (must come before /proc/cmdline is read) ---
 mkdir -p /proc /sys /dev /tmp /run /var/log /root
@@ -42,6 +80,15 @@ hostname warmbox
 # boot initramfs mounts the root read-only and expects a service manager to
 # remount it. We are the service manager, so do it here. No-op on tmpfs root.
 mount -o remount,rw / 2>/dev/null || true
+
+# Entropy: load virtio-rng (CONFIG_HW_RANDOM_VIRTIO=m; the module ships in
+# every image per the Dockerfile KEEP list, but nothing loaded it — there
+# is no udev/mdev here to act on the modalias uevent). It seeds the kernel
+# CRNG, which /dev/urandom reads below (dbus-uuidgen, dropbearkey, the VNC
+# password) would otherwise wait on. Backgrounded so the load overlaps
+# cmdline parsing and the virtio_net modprobe; a missing module on an
+# older image fails silently off the serial path.
+modprobe virtio-rng 2>/dev/null &
 
 # --- kernel cmdline ---
 VM_ID=""
@@ -82,22 +129,30 @@ fi
 
 # --- network ---
 modprobe virtio_net 2>/dev/null
+# AF_PACKET is a module on the current virt kernel; udhcpc cannot even open
+# its socket without it (see the Dockerfile KEEP list).
+modprobe af_packet 2>/dev/null || modprobe packet 2>/dev/null
 ip link set lo up
 i=0
-while [ $i -lt 50 ]; do
+while [ $i -lt 100 ]; do
     IFACE=$(ls /sys/class/net 2>/dev/null | grep -v '^lo$' | head -1)
     [ -n "$IFACE" ] && break
-    sleep 0.1
+    sleep 0.05
     i=$((i+1))
 done
 DHCP_PID=""
 if [ -n "$IFACE" ]; then
     ip link set "$IFACE" up 2>/dev/null
     # DHCP runs in the background while the agent and ssh start below; it is
-    # joined (and the address captured) once they are up. udhcpc with these
-    # flags otherwise blocks this script until the lease lands (or the full
-    # retry budget expires), delaying every service behind it.
-    udhcpc -i "$IFACE" -b -q -t 10 -T 2 >/var/log/dhcp.log 2>&1 &
+    # joined (and the address captured) once they are up. Do NOT add -b:
+    # busybox udhcpc -b forks into the background when the first discover
+    # round fails, the parent exits at once, and the wait below returns
+    # before any lease lands — the IP capture then polls a still-empty
+    # address and the ready callback fires with no route (verified live:
+    # ip=none, 120s create timeouts). Without -b this process retries
+    # until the lease lands or the attempt budget expires, exactly the
+    # old foreground semantics, overlapped with service startup.
+    udhcpc -i "$IFACE" -q -t 10 -T 2 >/var/log/dhcp.log 2>&1 &
     DHCP_PID=$!
     log "dhcp started in background (pid $DHCP_PID)"
 fi
@@ -130,12 +185,74 @@ log "warmbox-agent started"
 # Dropbear serves key-only root logins on 22 for `warmbox ssh`. Passwords
 # stay disabled (-s): the CLI provisions its own key into authorized_keys
 # over the agent file API, so there is no password to leak or brute-force.
-# Host keys regenerate every boot (-R into a tmpfs /etc) — the CLI pins them
-# per-desktop in its own known_hosts (TOFU), so rotation is expected, not an
-# attack. Same NAT boundary as the agent above.
+# The host key is generated per boot into the (tmpfs on ephemeral boots)
+# upper — on a persistent volume it persists there, as the old -R keys did
+# after first use. The CLI pins it per-desktop in its own known_hosts
+# (TOFU), so rotation is expected, not an attack. Same NAT boundary as
+# the agent above.
 mkdir -p /etc/dropbear
-dropbear -R -s -p 22 >/var/log/dropbear.log 2>&1 &
+# Host key: ed25519 only, pre-generated in the background. Measured on
+# Dropbear v2025.88 in the built image: plain -R generates RSA+ECDSA+
+# Ed25519 lazily on the FIRST ssh connection (listen is immediate, no
+# key files appear until then), so the RSA cost is off the boot->ready
+# path today — but the first `warmbox ssh` pays it: ~2s first keyscan
+# vs ~0.04s once keys exist, RSA-2048 keygen alone 0.4-4.9s vs Ed25519
+# 40-250ms. Also, `-r <ed25519key> -R` does NOT restrict generation to
+# Ed25519 (verified: all three keys still generated), so the fast path
+# is: generate Ed25519 ourselves, start dropbear with -r pointing at it
+# and no -R. The client already pins whatever type is offered with
+# accept-new TOFU (cmd/warmbox buildSSHArgs), and prefers Ed25519 when
+# offered, so serving only Ed25519 changes nothing it checks. All in a
+# background subshell alongside the DHCP join below, so boot->ready
+# pays nothing serial; any keygen failure falls back to the old -R.
+(
+    DBKEY=/etc/dropbear/dropbear_ed25519_host_key
+    if [ ! -s "$DBKEY" ] && command -v dropbearkey >/dev/null 2>&1; then
+        dropbearkey -t ed25519 -f "$DBKEY" >/var/log/dropbear.log 2>&1 \
+            || rm -f "$DBKEY"
+    fi
+    if [ -s "$DBKEY" ]; then
+        dropbear -r "$DBKEY" -s -p 22 >>/var/log/dropbear.log 2>&1
+    else
+        dropbear -R -s -p 22 >>/var/log/dropbear.log 2>&1
+    fi
+) &
 log "dropbear started (key-only, port 22)"
+
+# Arm the readiness callback CONCURRENTLY on headless images, right after
+# the agent is up, instead of running its wget retries serially at the
+# end. The background loop gates on exactly today's headless ready
+# conditions — guest IP captured + agent port 7077 listening — then runs
+# the identical retry loop (report_ready). The main script still does
+# its own DHCP join and ss check, then joins this job at the ready
+# section; a nonzero exit (IP/agent never came up, or retries exhausted)
+# falls back to the sequential loop there. Desktop images are NOT armed:
+# their ready gate also requires the GUI joins and VNCPASS is only minted
+# later, so the sequential path below stays as-is for them.
+READY_BG_PID=""
+if [ -f /etc/warmbox/headless ] && [ -n "$VM_ID" ] && [ -n "$HOST_ADDR" ] && [ -n "$IFACE" ]; then
+    (
+        CBIP=""
+        i=0
+        while [ $i -lt 100 ] && [ -z "$CBIP" ]; do
+            CBIP=$(ip -4 addr show "$IFACE" 2>/dev/null | grep -o 'inet [0-9.]*' | awk '{print $2}')
+            [ -n "$CBIP" ] && break
+            sleep 0.1
+            i=$((i+1))
+        done
+        [ -n "$CBIP" ] || exit 1
+        i=0
+        while [ $i -lt 200 ]; do
+            ss -ltn 2>/dev/null | grep -q ':7077' && break
+            sleep 0.1
+            i=$((i+1))
+        done
+        ss -ltn 2>/dev/null | grep -q ':7077' || exit 1
+        report_ready "$CBIP"
+    ) &
+    READY_BG_PID=$!
+    log "ready callback armed in background (headless)"
+fi
 
 # Join DHCP now that the agent and ssh are up, and capture the address the
 # readiness callback reports. Bounded poll: if udhcpc is still negotiating
@@ -144,14 +261,23 @@ log "dropbear started (key-only, port 22)"
 if [ -n "$DHCP_PID" ]; then
     wait "$DHCP_PID" 2>/dev/null
     i=0
-    while [ $i -lt 50 ] && [ -z "${IP:-}" ]; do
+    while [ $i -lt 100 ] && [ -z "${IP:-}" ]; do
         IP=$(ip -4 addr show "$IFACE" 2>/dev/null | grep -o 'inet [0-9.]*' | awk '{print $2}')
         [ -n "$IP" ] && break
-        sleep 0.1
+        sleep 0.05
         i=$((i+1))
     done
 fi
 log "id=${VM_ID:-?} iface=${IFACE:-none} ip=${IP:-none}"
+if [ "${IP:-none}" = "none" ]; then
+    # Boot debugging: a failed DHCP lease leaves no other trace once the VM
+    # is destroyed, so dump the client log and link state to the console.
+    echo "--- dhcp.log ---" >/dev/hvc0
+    cat /var/log/dhcp.log >/dev/hvc0 2>&1
+    echo "--- ip ---" >/dev/hvc0
+    ip -4 addr show "$IFACE" >/dev/hvc0 2>&1
+    echo "--- end ---" >/dev/hvc0
+fi
 
 # --- phone access: tailscale + opencode web (toolchain images only) ---
 # Lets a toolchain desktop be reached from a phone with no laptop in the loop:
@@ -465,34 +591,24 @@ done
 if ss -ltn 2>/dev/null | grep -q ":$READY_PORT"; then
     log "READY: port $READY_PORT listening"
     if [ -n "$VM_ID" ] && [ -n "$HOST_ADDR" ]; then
-        # The readiness callback is control-plane traffic: never through the
-        # egress proxy (busybox wget ignores no_proxy).
-        READY_URL="http://${HOST_ADDR}:${API_PORT}/internal/ready?id=${VM_ID}&ip=${IP}"
-        if [ -n "$VNCPASS" ]; then
-            READY_URL="${READY_URL}&vncpass=${VNCPASS}"
+        # The callback itself (proxy-stripped wget, 30 tries at 0.25s —
+        # the host listener appears only once this VM brings vmnet up,
+        # and one lost callback costs a ~90s daemon timeout) lives in
+        # report_ready() above. On headless it was armed right after the
+        # agent started and has been running concurrently with the DHCP
+        # join and the ss poll above, gated on this same port + IP; join
+        # it here (exit 0 = delivered; it is only armed when VM_ID and
+        # HOST_ADDR are set). Any other outcome (IP/agent never came up
+        # in its window, retries exhausted) reruns sequentially with the
+        # main script's captured IP, exactly as before. Desktop images
+        # were never armed and always take the sequential path.
+        if [ -n "$READY_BG_PID" ]; then
+            wait "$READY_BG_PID" 2>/dev/null
+            _cb_rc=$?
+            [ "$_cb_rc" -eq 0 ] || report_ready "${IP:-}"
+        else
+            report_ready "${IP:-}"
         fi
-        # The host's listener on the other side of slirp is bound only once
-        # this VM has brought the vmnet interface up, so a guest that boots
-        # fast can out-run it. One lost callback is not retried anywhere: the
-        # daemon waits out its ~90s boot timeout and destroys a perfectly good
-        # VM, turning a 6s boot into a 97s one. Keep asking — 30 tries at a
-        # short cadence; the listener appears within seconds of the first VM
-        # starting, and the host side keeps its own retry patience.
-        tries=0
-        while :; do
-            if env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    -u all_proxy -u ALL_PROXY -u no_proxy -u NO_PROXY \
-                    wget -q -O /dev/null "$READY_URL"; then
-                log "reported ready to ${HOST_ADDR}:${API_PORT}"
-                break
-            fi
-            tries=$((tries + 1))
-            if [ "$tries" -ge 30 ]; then
-                log "WARN: readiness callback failed after $tries attempts"
-                break
-            fi
-            sleep 0.25
-        done
     fi
 else
     log "WARN: port $READY_PORT not listening"

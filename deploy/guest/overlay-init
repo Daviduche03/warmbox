@@ -11,7 +11,17 @@
 
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 
-log() { echo "[warmbox-initrd] $*" > /dev/kmsg 2>/dev/null; }
+# Guest-uptime prefix, same rationale as /init: makes the kmsg stream a
+# phase timeline (modprobes -> base mount -> writable layer -> switch_root).
+# Builtins only (read + printf): this initrd ships no cut/awk applet links
+# (build.sh guarantees only sh/mount/mkdir/modprobe/sleep/switch_root/find).
+log() {
+    # [ -r ] first: a failed redirection is reported by the shell itself, and
+    # `2>/dev/null` on read does not suppress that, so an early call before
+    # /proc is mounted would print "can't open /proc/uptime" to the console.
+    if [ -r /proc/uptime ]; then read _up _rest < /proc/uptime; else _up=0.000; fi
+    printf '[%10s] [warmbox-initrd] %s\n' "${_up:-0.000}" "$*" > /dev/kmsg 2>/dev/null
+}
 
 mount -t proc proc /proc 2>/dev/null
 mount -t sysfs sys /sys 2>/dev/null
@@ -20,9 +30,14 @@ mkdir -p /dev/pts /dev/shm
 mount -t devpts devpts /dev/pts 2>/dev/null
 mount -t tmpfs tmpfs /dev/shm 2>/dev/null
 
-for m in virtio_pci virtio_blk squashfs overlay ext4; do
+# virtio_pci is intentionally absent: it is built into the kernel
+# (CONFIG_VIRTIO_PCI=y, listed in modules.builtin, no .ko ships), so
+# modprobing it was a serial no-op on every boot. The rest are =m in
+# /boot/config-* (verified in the built images) and must stay.
+for m in virtio_blk squashfs overlay ext4; do
     modprobe "$m" 2>/dev/null
 done
+log "initrd modules loaded (virtio_blk squashfs overlay ext4)"
 
 # The host says whether a persistent volume is attached (warmbox.volume=1 on
 # the cmdline; /proc is mounted above). Ephemeral boots have no /dev/vdb and
@@ -37,8 +52,8 @@ for kv in $(cat /proc/cmdline 2>/dev/null); do
 done
 
 i=0
-while [ ! -b /dev/vda ] && [ $i -lt 50 ]; do
-    sleep 0.1
+while [ ! -b /dev/vda ] && [ $i -lt 100 ]; do
+    sleep 0.05
     i=$((i+1))
 done
 if [ ! -b /dev/vda ]; then
@@ -56,8 +71,8 @@ fi
 UPPER=/overlay
 if [ "$HAVE_VOLUME" = "1" ]; then
     i=0
-    while [ ! -b /dev/vdb ] && [ $i -lt 30 ]; do
-        sleep 0.1
+    while [ ! -b /dev/vdb ] && [ $i -lt 60 ]; do
+        sleep 0.05
         i=$((i+1))
     done
 fi
