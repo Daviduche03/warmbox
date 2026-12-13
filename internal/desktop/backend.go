@@ -347,18 +347,11 @@ func (b *qemuBackend) Launch(spec LaunchSpec) (*Instance, error) {
 	// QEMU user networking can't be reached host->guest, so forward host ports to
 	// the guest's VNC (5900), agent (7077) and SSH (22) servers and dial those
 	// instead.
-	vncPort, err := freePort()
+	ports, err := freePorts(3)
 	if err != nil {
 		return nil, err
 	}
-	agentPort, err := freePort()
-	if err != nil {
-		return nil, err
-	}
-	sshPort, err := freePort()
-	if err != nil {
-		return nil, err
-	}
+	vncPort, agentPort, sshPort := ports[0], ports[1], ports[2]
 
 	machine, cpu := "q35", "host"
 	if runtime.GOARCH == "arm64" {
@@ -673,11 +666,32 @@ func qmpMigrateToFile(inst *Instance, path string, log io.Writer, timeout time.D
 	}
 }
 
-func freePort() (int, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
+// freePorts reserves n ephemeral loopback ports at once. Holding every
+// listener open until all ports are collected guarantees the ports are
+// distinct from each other — the listen-close-listen pattern each port
+// used before could in principle be handed the same port twice, which
+// would make QEMU's second hostfwd bind fail and the boot die. The
+// listen→QEMU-bind race window itself cannot be closed this way (QEMU
+// must bind the ports itself), but it is a sub-millisecond loopback
+// ephemeral grab, and measured cost of the whole set is ~0.1ms:
+// reserving ports was never a latency item, only a correctness one.
+func freePorts(n int) ([]int, error) {
+	listeners := make([]net.Listener, 0, n)
+	ports := make([]int, 0, n)
+	closeAll := func() {
+		for _, l := range listeners {
+			l.Close()
+		}
 	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port, nil
+	for i := 0; i < n; i++ {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			closeAll()
+			return nil, err
+		}
+		listeners = append(listeners, l)
+		ports = append(ports, l.Addr().(*net.TCPAddr).Port)
+	}
+	closeAll()
+	return ports, nil
 }

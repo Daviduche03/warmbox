@@ -156,6 +156,7 @@ func resolveBootOrder(specPhase, metaBoot, diskPath string) string {
 }
 
 func (m *Manager) start(spec StartSpec) (*VM, error) {
+	t0 := time.Now()
 	id, volumeName, volumeImage := spec.ID, spec.VolumeName, spec.VolumeImage
 	// Every VM boots a named image: a caller that names none gets this daemon's
 	// default. The warm pool boots this way, so getting it wrong would hand out
@@ -422,23 +423,31 @@ func (m *Manager) start(spec StartSpec) (*VM, error) {
 		m.unlockImage(lockedImage, id)
 		return nil, fmt.Errorf("starting %s: %w", m.backend.Name(), err)
 	}
+	// Host launch phase ends here: from start() entry (image resolve,
+	// per-kind prep, backend Launch) to the hypervisor process spawned.
+	// Everything after is hypervisor init + guest boot, measured as
+	// "ready" when the guest reports in (see logBooted).
+	launched := time.Now()
+	launchMs := launched.Sub(t0).Milliseconds()
 
 	vm := &VM{
-		ID:        id,
-		State:     StateBooting,
-		Started:   time.Now(),
-		Volume:    volumeName,
-		Headless:  meta.Headless,
-		Raw:       launch.Raw,
-		ImageKind: img.kind,
-		forwards:  inst.Forwards,
-		cmd:       cmd,
-		inst:      inst,
-		dir:       dir,
-		launch:    launch,
-		image:     imageName,
-		ready:     make(chan struct{}),
-		done:      make(chan struct{}),
+		ID:          id,
+		State:       StateBooting,
+		Started:     time.Now(),
+		Volume:      volumeName,
+		Headless:    meta.Headless,
+		Raw:         launch.Raw,
+		ImageKind:   img.kind,
+		forwards:    inst.Forwards,
+		cmd:         cmd,
+		inst:        inst,
+		dir:         dir,
+		launch:      launch,
+		image:       imageName,
+		launchMs:    launchMs,
+		procStarted: launched,
+		ready:       make(chan struct{}),
+		done:        make(chan struct{}),
 	}
 
 	m.mu.Lock()
@@ -456,6 +465,7 @@ func (m *Manager) start(spec StartSpec) (*VM, error) {
 		// that legitimately takes twenty minutes.
 		vm.markReady("")
 		fmt.Fprintf(m.log, "desktop: vm %s ready (raw iso boot, host vnc console)\n", id)
+		m.logBooted(vm)
 	}
 
 	return vm, nil
@@ -509,10 +519,34 @@ func (m *Manager) MarkReady(id, ip string) error {
 			}
 		}
 	}
+	// First readiness report only: a duplicate report from the guest
+	// must not emit a second phase line. wasReady (the ready channel),
+	// not the state, is the test — the watcher may already have flipped
+	// a just-exited VM to dead by the time a late report lands.
+	firstReady := !vm.wasReady()
 	m.mu.Unlock()
 	vm.markReady(ip)
 	fmt.Fprintf(m.log, "desktop: vm %s ready at %s\n", id, ip)
+	if firstReady {
+		m.logBooted(vm)
+	}
 	return nil
+}
+
+// logBooted reports the cold-boot phase split once a VM is ready:
+// launch is the host-side span (start() entry → hypervisor process
+// spawned: image resolve, per-kind prep, backend Launch, cmd.Start)
+// and ready is hypervisor init + guest boot (process spawned → guest
+// readiness report). One line per boot, emitted only on the first
+// readiness report, in the same parenthesised style as
+// relaunchFromSnapshot's checkpoint line. VMs without a recorded
+// launch (restored checkpoints) log nothing here.
+func (m *Manager) logBooted(vm *VM) {
+	if vm.procStarted.IsZero() {
+		return
+	}
+	fmt.Fprintf(m.log, "desktop: vm %s booted (launch=%dms ready=%dms)\n",
+		vm.ID, vm.launchMs, time.Since(vm.procStarted).Milliseconds())
 }
 
 // ErrExitedBeforeReady is a boot whose VM process ended before the guest

@@ -69,6 +69,16 @@ type VM struct {
 	// -incoming URI added. image names the guest image for checkpoint metadata.
 	launch LaunchSpec
 	image  string
+	// Boot timing split for the "booted (launch=… ready=…)" log line:
+	// launchMs is Manager.start entry → cmd.Start returning (resolve,
+	// per-kind prep, backend Launch, process spawn); procStarted is when
+	// cmd.Start returned, so ready time runs from there to markReady
+	// (hypervisor init + guest boot). Set once at construction, before
+	// the VM is published in the manager map, and read-only afterwards;
+	// zero for VMs not created via start (restores log their own phases
+	// in relaunchFromSnapshot).
+	launchMs    int64
+	procStarted time.Time
 	// pausedFrom remembers the state to restore when a paused VM resumes.
 	pausedFrom State
 	ready      chan struct{}
